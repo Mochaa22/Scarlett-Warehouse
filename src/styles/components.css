@@ -890,8 +890,8 @@ tbody tr:hover {
 .masuk-loc-pill {
   display: inline-flex;
   align-items: center;
-  max-width: 100%;
-  word-break: break-word;
+  white-space: nowrap;
+  flex-shrink: 0;
   padding: 3px 9px;
   border-radius: 6px;
   background: var(--info-bg);
@@ -900,6 +900,10 @@ tbody tr:hover {
   font-weight: 700;
   font-size: 12px;
   letter-spacing: 0.02em;
+}
+
+tbody td:has(> .masuk-loc-pill) {
+  white-space: nowrap;
 }
 
 .masuk-chk {
