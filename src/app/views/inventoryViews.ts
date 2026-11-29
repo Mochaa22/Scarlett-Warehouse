@@ -27,6 +27,7 @@ export function renderStok(root, d, an) {
     }).filter(function (r) {
       if (appState.stokFilter === 'ada' && !(r.qty > 0)) return false;
       if (appState.stokFilter === 'menipis' && !(r.qty > 0 && r.qty <= d.min)) return false;
+      if (appState.stokFilter === 'kosong' && Number(r.qty || 0) !== 0) return false;
       if (appState.stokFilter === 'minus' && !(r.qty < 0)) return false;
       if (appState.stokCategoryFilter && (r.kategori || 'Lainnya') !== appState.stokCategoryFilter) return false;
       if (!curQ) return true;
@@ -93,6 +94,7 @@ export function renderStok(root, d, an) {
     '<button type="button" class="seg-btn' + (appState.stokFilter === 'all' ? ' active' : '') + '" data-sf="all">Semua</button>' +
     '<button type="button" class="seg-btn' + (appState.stokFilter === 'ada' ? ' active' : '') + '" data-sf="ada">Ada Stok</button>' +
     '<button type="button" class="seg-btn' + (appState.stokFilter === 'menipis' ? ' active' : '') + '" data-sf="menipis">Menipis (≤' + fmtNum(d.min) + ')</button>' +
+    '<button type="button" class="seg-btn' + (appState.stokFilter === 'kosong' ? ' active' : '') + '" data-sf="kosong">Kosong</button>' +
     '<button type="button" class="seg-btn' + (appState.stokFilter === 'minus' ? ' active' : '') + '" data-sf="minus">Minus</button>' +
     '</div>' +
     (canViewStockHistory ? '<button type="button" class="btn" id="copy-stok-btn">Salin ke Sheets</button>' : '') +
