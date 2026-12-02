@@ -1213,3 +1213,233 @@ tbody td:has(> .masuk-loc-pill) {
 
 /* Responsive tool-tile-grid handled in layout.css */
 
+/* Pagination Bar */
+.pagination-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  font-size: 12.5px;
+}
+
+.pagination-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.pagination-size-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pagination-size-select {
+  width: auto;
+  min-width: 68px;
+  min-height: 32px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+}
+
+.pagination-btns {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.pagination-ellipsis {
+  padding: 0 4px;
+  color: var(--text-subtle);
+  font-weight: 700;
+}
+
+/* Surat Jalan Detail & Printable Sheet */
+.sj-print-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sj-sheet-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.sj-sheet-kicker {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--accent-text);
+}
+
+.sj-sheet-title {
+  margin: 2px 0 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.sj-sheet-date {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.sj-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.sj-detail-item {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.sj-detail-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-subtle);
+  margin-bottom: 3px;
+}
+
+.sj-detail-val {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.sj-sign-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--border-strong);
+}
+
+.sj-sign-box {
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.sj-sign-title {
+  font-weight: 600;
+  margin-bottom: 38px;
+}
+
+.sj-sign-line {
+  font-weight: 600;
+  color: var(--text);
+}
+
+@media (max-width: 640px) {
+  .sj-detail-grid,
+  .sj-sign-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media print {
+  body.printing-surat-jalan > *:not(#detail-modal) {
+    display: none !important;
+  }
+  body.printing-surat-jalan #detail-modal {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    backdrop-filter: none !important;
+  }
+  body.printing-surat-jalan #detail-modal .modal-box {
+    max-width: 100% !important;
+    max-height: none !important;
+    box-shadow: none !important;
+    border: none !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+  body.printing-surat-jalan #detail-modal .modal-head,
+  body.printing-surat-jalan #detail-modal .modal-foot {
+    display: none !important;
+  }
+  body.printing-surat-jalan #detail-modal .modal-body {
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+  body.printing-surat-jalan .sj-detail-item {
+    background: #f8fafc !important;
+    border-color: #cbd5e1 !important;
+  }
+  body.printing-surat-jalan .sj-detail-val,
+  body.printing-surat-jalan .sj-sheet-title,
+  body.printing-surat-jalan .sj-sign-line,
+  body.printing-surat-jalan table th,
+  body.printing-surat-jalan table td {
+    color: #0f172a !important;
+  }
+}
+
+/* Inline Surat Jalan & Admin fields inside Antrean Surat Jalan table row */
+.sj-row-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(125px, 1fr));
+  gap: 6px;
+  min-width: 265px;
+}
+
+.sj-row-grid .masuk-admin-inp {
+  width: 100%;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: 12px;
+  min-height: 32px;
+}
+
+.sj-admin-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 165px;
+}
+
+.sj-admin-stack .masuk-admin-inp {
+  width: 100%;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: 12px;
+  min-height: 32px;
+}
+
+.sj-qty-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+@media (max-width: 760px) {
+  .sj-row-grid {
+    grid-template-columns: 1fr;
+    min-width: 190px;
+  }
+}
+

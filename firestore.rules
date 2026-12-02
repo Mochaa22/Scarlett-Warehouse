@@ -197,10 +197,11 @@ service cloud.firestore {
         && isValidId(data.warehouseId)
         && data.warehouseId == warehouseId
         && isValidId(data.ownerId)
-        && data.kind is string && data.kind in ['master', 'lokasi', 'opening', 'allstock']
+        && data.kind is string && data.kind in ['master', 'lokasi', 'opening', 'allstock', 'supplier']
         && data.barcode is string && data.barcode.size() <= 128
         && data.sku is string && data.sku.size() <= 128
         && data.nama is string && data.nama.size() <= 256
+        && (data.kind != 'supplier' || (data.nama.size() >= 1 && data.nama.size() <= 128))
         && data.kategori is string && data.kategori.size() <= 128
         && data.lok is string && data.lok.size() <= 128
         && data.qty is number
@@ -210,12 +211,15 @@ service cloud.firestore {
 
     function isValidTransaction(data, warehouseId, txId) {
       return data.keys().hasAll(['id', 'warehouseId', 'ownerId', 'txType', 'tgl', 'barcode', 'sku', 'nama', 'lok', 'dari', 'ke', 'qty', 'inboundQty', 'sistem', 'fisik', 'selisih', 'exp', 'batch', 'ket', 'by', 'n', 'ancanthoDone', 'ancanthoBy', 'ancanthoKet', 'ancanthoAt', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'txType', 'tgl', 'barcode', 'sku', 'nama', 'lok', 'dari', 'ke', 'qty', 'inboundQty', 'sistem', 'fisik', 'selisih', 'exp', 'batch', 'ket', 'by', 'n', 'ancanthoDone', 'ancanthoBy', 'ancanthoKet', 'ancanthoAt', 'createdAt', 'updatedAt', 'supplier', 'driver', 'noPlat', 'noDoc', 'pairId', 'partnerWhId', 'defectRefId', 'memberEmails'])
+        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'txType', 'tgl', 'barcode', 'sku', 'nama', 'lok', 'dari', 'ke', 'qty', 'inboundQty', 'sistem', 'fisik', 'selisih', 'exp', 'batch', 'ket', 'by', 'n', 'ancanthoDone', 'ancanthoBy', 'ancanthoKet', 'ancanthoAt', 'createdAt', 'updatedAt', 'supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'pairId', 'partnerWhId', 'defectRefId', 'memberEmails'])
         && isValidMemberEmails(data)
         && (!data.keys().hasAny(['supplier']) || (data.supplier is string && data.supplier.size() <= 128))
         && (!data.keys().hasAny(['driver']) || (data.driver is string && data.driver.size() <= 128))
         && (!data.keys().hasAny(['noPlat']) || (data.noPlat is string && data.noPlat.size() <= 128))
         && (!data.keys().hasAny(['noDoc']) || (data.noDoc is string && data.noDoc.size() <= 128))
+        && (!data.keys().hasAny(['po_delivery_number']) || (data.po_delivery_number is string && data.po_delivery_number.size() <= 128))
+        && (!data.keys().hasAny(['vehicle_plate_number']) || (data.vehicle_plate_number is string && data.vehicle_plate_number.size() <= 128))
+        && (!data.keys().hasAny(['driver_name']) || (data.driver_name is string && data.driver_name.size() <= 128))
         && (!data.keys().hasAny(['pairId']) || (data.pairId is string && data.pairId.size() <= 128))
         && (!data.keys().hasAny(['partnerWhId']) || (data.partnerWhId is string && data.partnerWhId.size() <= 128))
         && (!data.keys().hasAny(['defectRefId']) || (data.defectRefId is string && data.defectRefId.size() <= 128))
@@ -359,8 +363,11 @@ service cloud.firestore {
 
     function isValidInboundEntry(data, warehouseId, entryId) {
       return data.keys().hasAll(['id', 'warehouseId', 'ownerId', 'tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'barcode', 'sku', 'nama', 'exp', 'qty', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'barcode', 'sku', 'nama', 'exp', 'qty', 'memberEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'barcode', 'sku', 'nama', 'exp', 'qty', 'memberEmails', 'createdAt', 'updatedAt'])
         && isValidMemberEmails(data)
+        && (!data.keys().hasAny(['po_delivery_number']) || (data.po_delivery_number is string && data.po_delivery_number.size() <= 128))
+        && (!data.keys().hasAny(['vehicle_plate_number']) || (data.vehicle_plate_number is string && data.vehicle_plate_number.size() <= 128))
+        && (!data.keys().hasAny(['driver_name']) || (data.driver_name is string && data.driver_name.size() <= 128))
         && isValidId(data.id)
         && data.id == entryId
         && isValidId(data.warehouseId)
@@ -589,8 +596,8 @@ service cloud.firestore {
               (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId)) &&
               existing().ancanthoDone == false &&
               (
-                incoming().diff(existing()).affectedKeys().hasOnly(['by', 'tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'pairId', 'partnerWhId', 'defectRefId', 'barcode', 'sku', 'nama', 'lok', 'dari', 'ke', 'exp', 'batch', 'qty', 'ket', 'memberEmails', 'updatedAt']) ||
-                incoming().diff(existing()).affectedKeys().hasOnly(['inboundQty', 'ancanthoDone', 'ancanthoBy', 'ancanthoKet', 'ancanthoAt', 'memberEmails', 'updatedAt'])
+                incoming().diff(existing()).affectedKeys().hasOnly(['by', 'tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'pairId', 'partnerWhId', 'defectRefId', 'barcode', 'sku', 'nama', 'lok', 'dari', 'ke', 'exp', 'batch', 'qty', 'ket', 'memberEmails', 'updatedAt']) ||
+                incoming().diff(existing()).affectedKeys().hasOnly(['supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'inboundQty', 'ancanthoDone', 'ancanthoBy', 'ancanthoKet', 'ancanthoAt', 'memberEmails', 'updatedAt'])
               )
             )
           );
@@ -749,7 +756,7 @@ service cloud.firestore {
             isAdmin() ||
             (
               (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId)) &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'barcode', 'sku', 'nama', 'exp', 'qty', 'memberEmails', 'updatedAt'])
+              incoming().diff(existing()).affectedKeys().hasOnly(['tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'barcode', 'sku', 'nama', 'exp', 'qty', 'memberEmails', 'updatedAt'])
             )
           );
         allow delete: if isVerified() && allowsAssignedWarehouse(warehouseId) && isValidId(warehouseId) && isValidId(entryId) && (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId));

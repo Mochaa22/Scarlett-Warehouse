@@ -1,4 +1,5 @@
 import { computeCycleSessionMetrics, getMasukInboundMatch, isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
+import { normalizeSuratJalanRecord } from '../core/suratJalan.ts';
 import { computeWarehouseAnalysis, findMasterByBarcode, validateKeluarItem } from '../core/stockEngine.ts';
 import { curData, getWhMeta, readWarehouseData, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { appState, renderApp } from '../state/store.ts';
@@ -711,14 +712,15 @@ export function exportAllDatabaseExcel() {
       });
     });
 
-    (d.inboundRegister || []).forEach(function (ib) {
+    (d.inboundRegister || []).forEach(function (rawIb) {
+      var ib = normalizeSuratJalanRecord(rawIb);
       inboundRows.push([
         whName,
         ib.tgl || '',
         ib.supplier || '',
-        ib.driver || '',
-        ib.noPlat || '',
-        ib.noDoc || '',
+        ib.po_delivery_number || ib.noDoc || '',
+        ib.vehicle_plate_number || '',
+        ib.driver_name || '',
         ib.barcode || '',
         ib.sku || '',
         ib.nama || '',
@@ -789,7 +791,7 @@ export function exportAllDatabaseExcel() {
   ], cycleRows);
 
   appendNeatSheet(wb, usedNames, 'Surat Jalan Inbound', [
-    'Nama Gudang', 'Tanggal', 'Supplier', 'Driver', 'No Plat', 'No Doc',
+    'Nama Gudang', 'Tanggal', 'Supplier', 'No. PO / Surat Jalan', 'Plat Nomor Kendaraan', 'Nama Driver',
     'Barcode', 'SKU', 'Nama Barang', 'Expired Date', 'Total Qty'
   ], inboundRows);
 
@@ -920,10 +922,10 @@ export function exportFilteredSuratJalanExcel(
       return [
         whName,
         r.tgl || '',
-        r.supplier || '',
-        r.driver || '',
-        r.noPlat || '',
-        im.noDoc || r.noDoc || '',
+        im.supplier || r.supplier || '',
+        im.po_delivery_number || r.po_delivery_number || im.noDoc || r.noDoc || '',
+        im.vehicle_plate_number || r.vehicle_plate_number || r.noPlat || '',
+        im.driver_name || r.driver_name || r.driver || '',
         r.barcode || '',
         r.sku || '',
         r.nama || '',
@@ -940,7 +942,7 @@ export function exportFilteredSuratJalanExcel(
       ];
     });
     appendNeatSheet(wb, usedNames, 'Antrean Surat Jalan', [
-      'Nama Gudang', 'Tanggal', 'Supplier', 'Driver', 'No Plat', 'No Doc',
+      'Nama Gudang', 'Tanggal', 'Supplier', 'No. PO / Surat Jalan', 'Plat Nomor Kendaraan', 'Nama Driver',
       'Barcode', 'SKU', 'Nama Barang', 'Lokasi', 'Expired Date',
       'Qty Stockkeeper', 'Qty Surat Jalan', 'Status Match', 'Status Ancantho',
       'PIC Stockkeeper', 'Admin Penginput', 'Waktu Done', 'Keterangan Admin'
@@ -948,14 +950,15 @@ export function exportFilteredSuratJalanExcel(
   }
 
   if (registerRows && registerRows.length > 0) {
-    var rData = registerRows.map(function (ib) {
+    var rData = registerRows.map(function (rawIb) {
+      var ib = normalizeSuratJalanRecord(rawIb);
       return [
         whName,
         ib.tgl || '',
         ib.supplier || '',
-        ib.driver || '',
-        ib.noPlat || '',
-        ib.noDoc || '',
+        ib.po_delivery_number || ib.noDoc || '',
+        ib.vehicle_plate_number || '',
+        ib.driver_name || '',
         ib.barcode || '',
         ib.sku || '',
         ib.nama || '',
@@ -964,7 +967,7 @@ export function exportFilteredSuratJalanExcel(
       ];
     });
     appendNeatSheet(wb, usedNames, 'Register Surat Jalan', [
-      'Nama Gudang', 'Tanggal', 'Supplier', 'Driver', 'No Plat', 'No Doc',
+      'Nama Gudang', 'Tanggal', 'Supplier', 'No. PO / Surat Jalan', 'Plat Nomor Kendaraan', 'Nama Driver',
       'Barcode', 'SKU', 'Nama Barang', 'Expired Date', 'Total Qty'
     ], rData);
   }

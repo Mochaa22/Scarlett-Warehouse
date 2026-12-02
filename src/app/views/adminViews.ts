@@ -1,4 +1,5 @@
 import { buildSampleData, isLocalDevEnvironment } from '../core/seedData.ts';
+import { addSupplierToWarehouse, getAllSuppliers, isDefaultSupplier, normalizeSupplierName, removeSupplierFromWarehouse } from '../core/suratJalan.ts';
 import { computeWarehouseAnalysis } from '../core/stockEngine.ts';
 import { curData, defaultWhData, deleteWarehouseStorage, getWhMeta, readWarehouseData, saveRegistry, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { exportAllDatabaseExcel, importWorkbookToActive, parseDelimitedLines } from '../services/xlsxService.ts';
@@ -112,6 +113,7 @@ export function renderKelolaGudang(root) {
     var activeD = curData();
     if (byId('copy-master-chk').checked) {
       newData.master = activeD.master.map(function (m) { return Object.assign({}, m); });
+      newData.suppliers = Array.isArray(activeD.suppliers) ? activeD.suppliers.slice() : [];
     }
     if (byId('copy-lokasi-chk').checked) {
       newData.lokasi = activeD.lokasi.slice();
@@ -159,11 +161,399 @@ export function renderKelolaGudang(root) {
   });
 }
 
+export interface SingleMasterPayload {
+  barcode: string;
+  sku: string;
+  nama: string;
+  kategori?: string;
+}
+
+export function upsertSingleMasterItem(
+  whData: any,
+  payload: SingleMasterPayload,
+  editIdx: number | null,
+  expectedOrig?: { sku?: string; barcode?: string } | null
+): { ok: true; mode: 'add' | 'edit'; item: Record<string, any> } | { ok: false; error: string } {
+  if (!whData || !Array.isArray(whData.master)) {
+    return { ok: false, error: 'Data Master Barang gudang tidak valid.' };
+  }
+  var sku = normSku(payload.sku);
+  var bc = normBarcode(payload.barcode);
+  var nama = String(payload.nama || '').trim().replace(/\s+/g, ' ');
+  var kat = String(payload.kategori || '').trim().replace(/\s+/g, ' ');
+
+  if (!sku) return { ok: false, error: 'SKU wajib diisi dan tidak boleh kosong.' };
+  if (!nama) return { ok: false, error: 'Nama Produk wajib diisi dan tidak boleh kosong.' };
+
+  if (editIdx !== null && editIdx !== undefined) {
+    var existing = whData.master[editIdx];
+    if (!existing) {
+      return { ok: false, error: 'Data barang yang dipilih tidak ditemukan. Muat ulang pilihan Anda.' };
+    }
+    if (expectedOrig) {
+      if (normSku(existing.sku) !== normSku(expectedOrig.sku) || normBarcode(existing.barcode) !== normBarcode(expectedOrig.barcode)) {
+        return { ok: false, error: 'Daftar Master Barang telah berubah. Pilih ulang item sebelum menyimpan.' };
+      }
+    }
+  }
+
+  for (var i = 0; i < whData.master.length; i++) {
+    if (editIdx !== null && editIdx !== undefined && i === editIdx) continue;
+    var other = whData.master[i];
+    if (!other) continue;
+    var oBc = normBarcode(other.barcode);
+    var oSku = normSku(other.sku);
+    if (bc && oBc && bc === oBc) {
+      return { ok: false, error: 'Barcode "' + bc + '" sudah digunakan oleh SKU ' + (oSku || '-') + '.' };
+    }
+    if (sku && oSku && sku === oSku) {
+      var allowVariant = sku === '5000054' && bc && oBc && bc !== oBc;
+      if (!allowVariant) {
+        return { ok: false, error: 'SKU "' + sku + '" sudah terdaftar di Master Barang.' };
+      }
+    }
+  }
+
+  var nextObj: Record<string, any> = {
+    barcode: bc,
+    sku: sku,
+    nama: nama
+  };
+  if (kat) nextObj.kategori = kat;
+
+  if (editIdx !== null && editIdx !== undefined) {
+    whData.master[editIdx] = nextObj;
+    return { ok: true, mode: 'edit', item: nextObj };
+  }
+  whData.master.push(nextObj);
+  return { ok: true, mode: 'add', item: nextObj };
+}
+
+export function upsertSingleMasterLocation(
+  whData: any,
+  rawLoc: string,
+  editIdx: number | null,
+  expectedOrig?: string | null
+): { ok: true; mode: 'add' | 'edit'; lokasi: string } | { ok: false; error: string } {
+  if (!whData || !Array.isArray(whData.lokasi)) {
+    return { ok: false, error: 'Data Master Lokasi gudang tidak valid.' };
+  }
+  if (/[\r\n\t,;]/.test(String(rawLoc || ''))) {
+    return { ok: false, error: 'Hanya diperbolehkan mengisi 1 lokasi dalam satu kali proses.' };
+  }
+  var lok = normLoc(rawLoc);
+  if (!lok) {
+    return { ok: false, error: 'Nama / kode lokasi wajib diisi dan tidak boleh kosong.' };
+  }
+
+  if (editIdx !== null && editIdx !== undefined) {
+    var existing = whData.lokasi[editIdx];
+    if (existing === undefined || existing === null) {
+      return { ok: false, error: 'Lokasi yang dipilih tidak ditemukan. Pilih ulang lokasi Anda.' };
+    }
+    if (expectedOrig !== undefined && expectedOrig !== null && normLoc(existing) !== normLoc(expectedOrig)) {
+      return { ok: false, error: 'Daftar Master Lokasi telah berubah. Pilih ulang lokasi sebelum menyimpan.' };
+    }
+  }
+
+  for (var i = 0; i < whData.lokasi.length; i++) {
+    if (editIdx !== null && editIdx !== undefined && i === editIdx) continue;
+    if (normLoc(whData.lokasi[i]) === lok) {
+      return { ok: false, error: 'Lokasi "' + lok + '" sudah terdaftar di Master Lokasi.' };
+    }
+  }
+
+  if (editIdx !== null && editIdx !== undefined) {
+    whData.lokasi[editIdx] = lok;
+    return { ok: true, mode: 'edit', lokasi: lok };
+  }
+  whData.lokasi.push(lok);
+  return { ok: true, mode: 'add', lokasi: lok };
+}
+
+export interface BulkMasterResult {
+  ok: boolean;
+  added: number;
+  skippedDup: number;
+  skippedInvalid: number;
+  totalNow: number;
+  error?: string;
+}
+
+function isMasterHeaderRow(cols: any[]): boolean {
+  var c0 = String(cols[0] || '').trim().toUpperCase();
+  var c1 = String(cols[1] || '').trim().toUpperCase();
+  var c2 = String(cols[2] || '').trim().toUpperCase();
+  return /^(BARCODE|EAN|UPC)$/.test(c0) || /^(SKU|KODE)$/.test(c1) || /^(NAMA|PRODUK|NAMA PRODUK|ITEM)$/.test(c2);
+}
+
+function isLokasiHeaderRow(val: string): boolean {
+  var u = String(val || '').trim().toUpperCase();
+  return /^(LOKASI|NAMA LOKASI|KODE LOKASI|RAK|LOC|LOCATION)$/.test(u);
+}
+
+export function parseMasterBulkRowsFromAoa(aoa: any[][]): SingleMasterPayload[] {
+  if (!Array.isArray(aoa) || !aoa.length) return [];
+  var startRow = 0;
+  var colMap: { barcode: number; sku: number; nama: number; kategori: number } | null = null;
+
+  var scanLimit = Math.min(6, aoa.length);
+  for (var r = 0; r < scanLimit; r++) {
+    var row = aoa[r] || [];
+    var bcIdx = -1;
+    var skuIdx = -1;
+    var namaIdx = -1;
+    var katIdx = -1;
+    for (var c = 0; c < row.length; c++) {
+      var h = String(row[c] || '').trim().toUpperCase();
+      if (!h) continue;
+      if (/BARCODE|EAN|UPC/.test(h) && bcIdx < 0) bcIdx = c;
+      else if (/\bSKU\b|KODE/.test(h) && skuIdx < 0) skuIdx = c;
+      else if (/NAMA|PRODUK|ITEM|DESC/.test(h) && namaIdx < 0) namaIdx = c;
+      else if (/KATEGORI|CAT/.test(h) && katIdx < 0) katIdx = c;
+    }
+    if (skuIdx >= 0 && (namaIdx >= 0 || bcIdx >= 0)) {
+      startRow = r + 1;
+      colMap = {
+        barcode: bcIdx,
+        sku: skuIdx,
+        nama: namaIdx >= 0 ? namaIdx : skuIdx + 1,
+        kategori: katIdx
+      };
+      break;
+    }
+  }
+
+  var items: SingleMasterPayload[] = [];
+  for (var i = startRow; i < aoa.length; i++) {
+    var cur = aoa[i] || [];
+    if (colMap) {
+      items.push({
+        barcode: colMap.barcode >= 0 ? String(cur[colMap.barcode] || '') : '',
+        sku: String(cur[colMap.sku] || ''),
+        nama: String(cur[colMap.nama] || ''),
+        kategori: colMap.kategori >= 0 ? String(cur[colMap.kategori] || '') : ''
+      });
+    } else {
+      // Auto-detect offset if col A & B empty (Sheets GP1 layout: C=2, D=3, E=4, F=5)
+      var offset = (!String(cur[0] || '').trim() && !String(cur[1] || '').trim() && (String(cur[2] || '').trim() || String(cur[3] || '').trim())) ? 2 : 0;
+      items.push({
+        barcode: String(cur[offset] || ''),
+        sku: String(cur[offset + 1] || ''),
+        nama: String(cur[offset + 2] || ''),
+        kategori: String(cur[offset + 3] || '')
+      });
+    }
+  }
+  return items;
+}
+
+export function parseLokasiBulkFromAoa(aoa: any[][]): string[] {
+  if (!Array.isArray(aoa) || !aoa.length) return [];
+  var startRow = 0;
+  var colIdx = -1;
+  var scanLimit = Math.min(6, aoa.length);
+  for (var r = 0; r < scanLimit; r++) {
+    var row = aoa[r] || [];
+    for (var c = 0; c < row.length; c++) {
+      var h = String(row[c] || '').trim().toUpperCase();
+      if (/^(LOKASI|NAMA LOKASI|KODE LOKASI|RAK|LOC|LOCATION)$/.test(h)) {
+        startRow = r + 1;
+        colIdx = c;
+        break;
+      }
+    }
+    if (colIdx >= 0) break;
+  }
+
+  var out: string[] = [];
+  for (var i = startRow; i < aoa.length; i++) {
+    var cur = aoa[i] || [];
+    var picked = '';
+    if (colIdx >= 0) {
+      picked = String(cur[colIdx] || '');
+    } else {
+      for (var k = 0; k < cur.length; k++) {
+        var v = String(cur[k] || '').trim();
+        if (v) { picked = v; break; }
+      }
+    }
+    if (picked.trim() && !isLokasiHeaderRow(picked)) {
+      out.push(picked);
+    }
+  }
+  return out;
+}
+
+export function bulkImportMasterItems(
+  whData: any,
+  rawRows: SingleMasterPayload[],
+  mode: 'append' | 'replace'
+): BulkMasterResult {
+  if (!whData || !Array.isArray(whData.master)) {
+    return { ok: false, added: 0, skippedDup: 0, skippedInvalid: 0, totalNow: 0, error: 'Data Master Barang gudang tidak valid.' };
+  }
+  if (!Array.isArray(rawRows) || rawRows.length === 0) {
+    return { ok: false, added: 0, skippedDup: 0, skippedInvalid: 0, totalNow: whData.master.length, error: 'Tidak ada data baris untuk diunggah.' };
+  }
+
+  var targetList: any[] = mode === 'replace' ? [] : whData.master.map(function (m: any) { return Object.assign({}, m); });
+  var seenBc = new Set<string>();
+  var seenSku = new Set<string>();
+  var seen5000054Bc = new Set<string>();
+
+  targetList.forEach(function (m: any) {
+    var bc = normBarcode(m.barcode);
+    var sku = normSku(m.sku);
+    if (bc) seenBc.add(bc);
+    if (sku === '5000054' && bc) seen5000054Bc.add(bc);
+    else if (sku) seenSku.add(sku);
+  });
+
+  var added = 0;
+  var skippedDup = 0;
+  var skippedInvalid = 0;
+
+  rawRows.forEach(function (row, idx) {
+    if (idx === 0 && isMasterHeaderRow([row.barcode, row.sku, row.nama])) return;
+    var bc = normBarcode(row.barcode);
+    var sku = normSku(row.sku);
+    var nama = String(row.nama || '').trim().replace(/\s+/g, ' ');
+    var kat = String(row.kategori || '').trim().replace(/\s+/g, ' ');
+
+    if (!sku || !nama) {
+      if (bc || sku || nama) skippedInvalid++;
+      return;
+    }
+
+    var isDupBc = Boolean(bc && seenBc.has(bc));
+    var isDupSku = sku === '5000054'
+      ? (bc ? seen5000054Bc.has(bc) : seenSku.has(sku))
+      : seenSku.has(sku);
+
+    if (isDupBc || isDupSku) {
+      skippedDup++;
+      return;
+    }
+
+    var obj: Record<string, any> = { barcode: bc, sku: sku, nama: nama };
+    if (kat) obj.kategori = kat;
+    targetList.push(obj);
+    if (bc) seenBc.add(bc);
+    if (sku === '5000054' && bc) seen5000054Bc.add(bc);
+    else seenSku.add(sku);
+    added++;
+  });
+
+  if (added === 0 && mode === 'replace') {
+    return {
+      ok: false,
+      added: 0,
+      skippedDup: skippedDup,
+      skippedInvalid: skippedInvalid,
+      totalNow: whData.master.length,
+      error: 'Tidak ada baris Master Barang yang valid (SKU dan Nama wajib diisi).'
+    };
+  }
+  if (added === 0 && skippedDup === 0) {
+    return {
+      ok: false,
+      added: 0,
+      skippedDup: 0,
+      skippedInvalid: skippedInvalid,
+      totalNow: whData.master.length,
+      error: 'Tidak ada baris Master Barang yang valid (SKU dan Nama wajib diisi).'
+    };
+  }
+
+  whData.master = targetList;
+  return {
+    ok: true,
+    added: added,
+    skippedDup: skippedDup,
+    skippedInvalid: skippedInvalid,
+    totalNow: targetList.length
+  };
+}
+
+export function bulkImportMasterLocations(
+  whData: any,
+  rawLocs: string[],
+  mode: 'append' | 'replace'
+): BulkMasterResult {
+  if (!whData || !Array.isArray(whData.lokasi)) {
+    return { ok: false, added: 0, skippedDup: 0, skippedInvalid: 0, totalNow: 0, error: 'Data Master Lokasi gudang tidak valid.' };
+  }
+  if (!Array.isArray(rawLocs) || rawLocs.length === 0) {
+    return { ok: false, added: 0, skippedDup: 0, skippedInvalid: 0, totalNow: whData.lokasi.length, error: 'Tidak ada lokasi untuk diunggah.' };
+  }
+
+  var targetList: string[] = mode === 'replace' ? [] : whData.lokasi.map(normLoc).filter(Boolean);
+  var seen = new Set<string>(targetList);
+
+  var added = 0;
+  var skippedDup = 0;
+  var skippedInvalid = 0;
+
+  rawLocs.forEach(function (raw, idx) {
+    if (idx === 0 && isLokasiHeaderRow(raw)) return;
+    var lok = normLoc(raw);
+    if (!lok) {
+      if (String(raw || '').trim()) skippedInvalid++;
+      return;
+    }
+    if (seen.has(lok)) {
+      skippedDup++;
+      return;
+    }
+    seen.add(lok);
+    targetList.push(lok);
+    added++;
+  });
+
+  if (added === 0 && skippedDup === 0) {
+    return {
+      ok: false,
+      added: 0,
+      skippedDup: 0,
+      skippedInvalid: skippedInvalid,
+      totalNow: whData.lokasi.length,
+      error: 'Tidak ada lokasi valid untuk disimpan.'
+    };
+  }
+
+  whData.lokasi = targetList;
+  return {
+    ok: true,
+    added: added,
+    skippedDup: skippedDup,
+    skippedInvalid: skippedInvalid,
+    totalNow: targetList.length
+  };
+}
+
 // === HALAMAN 12: MASTER & IMPOR ===
 export function renderMasterImpor(root, d) {
+  var masterList = Array.isArray(d.master) ? d.master : [];
+  var lokasiList = Array.isArray(d.lokasi) ? d.lokasi : [];
+
+  if (appState.masterEditIdx !== null && (appState.masterEditIdx < 0 || appState.masterEditIdx >= masterList.length)) {
+    appState.masterEditIdx = null;
+  }
+  if (appState.lokasiEditIdx !== null && (appState.lokasiEditIdx < 0 || appState.lokasiEditIdx >= lokasiList.length)) {
+    appState.lokasiEditIdx = null;
+  }
+
+  var editingMasterItem = appState.masterEditIdx !== null ? masterList[appState.masterEditIdx] : null;
+  var editingMasterSnapshot = editingMasterItem ? { sku: editingMasterItem.sku, barcode: editingMasterItem.barcode } : null;
+  var editingLokasiVal = appState.lokasiEditIdx !== null ? lokasiList[appState.lokasiEditIdx] : null;
+
+  var masterMode = editingMasterItem ? 'single' : (appState.masterInputMode === 'bulk' ? 'bulk' : 'single');
+  var lokasiMode = editingLokasiVal !== null ? 'single' : (appState.lokasiInputMode === 'bulk' ? 'bulk' : 'single');
+
   var html = pageHeaderHtml(
     'Master & Impor',
-    'Impor seluruh buku kerja .xlsx dari Google Sheets ke gudang aktif atau tempel data Master dan Stok Awal secara manual.'
+    'Tambah atau edit Master Barang & Master Lokasi satuan (1 data) maupun bulk upload banyak sekaligus.'
   );
 
   if (window.__lastImportSummary && window.__lastImportSummary.length) {
@@ -174,68 +564,253 @@ export function renderMasterImpor(root, d) {
       '</div></div>';
   }
 
-  html += '<div class="card"><div class="card-header"><h2 class="card-title">1. Impor Spreadsheet (.xlsx) ke ' + esc(getWhMeta(appState.W.cur).nama) + '</h2></div>' +
+  // Form Single / Bulk: Master Barang & Master Lokasi
+  html += '<div class="grid-2">';
+
+  // --- CARD MASTER BARANG ---
+  html += '<div class="card' + (editingMasterItem ? ' masuk-edit-card' : '') + '">' +
+    '<div class="card-header">' +
+    '<h2 class="card-title">' + (editingMasterItem ? 'Edit 1 Master Barang' : (masterMode === 'bulk' ? 'Bulk Upload Master Barang' : 'Upload 1 Master Barang')) + '</h2>' +
+    (editingMasterItem
+      ? '<span class="badge badge-warn">Mode Edit (1 Data)</span>'
+      : '<div class="seg-group" role="tablist" aria-label="Mode input Master Barang">' +
+        '<button type="button" class="seg-btn' + (masterMode === 'single' ? ' active' : '') + '" data-master-mode="single">1 Data</button>' +
+        '<button type="button" class="seg-btn' + (masterMode === 'bulk' ? ' active' : '') + '" data-master-mode="bulk">Bulk Upload</button>' +
+        '</div>') +
+    '</div>';
+
+  if (masterMode === 'bulk') {
+    html += '<div class="field" style="margin-bottom:10px">' +
+      '<label for="bulk-master-file">Unggah File Excel / CSV (.xlsx, .xls, .csv, .txt)</label>' +
+      '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+      '<input id="bulk-master-file" type="file" accept=".xlsx,.xls,.csv,.tsv,.txt" style="display:none" />' +
+      '<button type="button" class="btn btn-sm" id="btn-bulk-master-file">Pilih File Bulk Barang</button>' +
+      '<span class="muted" style="font-size:12px">Atau tempel banyak baris di bawah</span>' +
+      '</div></div>' +
+      '<div class="field" style="margin-bottom:10px">' +
+      '<label for="paste-master-bulk">Tempel Data Master Barang (Barcode, SKU, Nama Produk[, Kategori])</label>' +
+      '<textarea id="paste-master-bulk" class="input" placeholder="8997236030012\t5000011\tScarlett Body Lotion Romansa\tBody Lotion\n8997236030029\t5000012\tScarlett Body Lotion Charming\tBody Lotion"></textarea>' +
+      '</div>' +
+      '<div class="field" style="margin-bottom:12px">' +
+      '<label for="bulk-master-action">Mode Penyimpanan Bulk</label>' +
+      '<select id="bulk-master-action" class="input">' +
+      '<option value="append">Tambah &amp; Gabung ke Data Existing (Lewati Duplikat)</option>' +
+      '<option value="replace">Timpa Seluruh Master Barang Lama</option>' +
+      '</select>' +
+      '</div>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+      '<button type="button" class="btn btn-primary" id="btn-bulk-master-submit">Proses Bulk Master Barang</button>' +
+      '</div>';
+  } else {
+    html += '<form id="form-master-item" novalidate>' +
+      '<div class="form-grid" style="margin-bottom:12px">' +
+      '<div class="field"><label for="master-sku-inp">SKU <span style="color:var(--accent)">*</span></label><input id="master-sku-inp" type="text" class="input mono" required placeholder="Contoh: 5000011" value="' + esc(editingMasterItem ? editingMasterItem.sku : '') + '" autocomplete="off" /></div>' +
+      '<div class="field"><label for="master-bc-inp">Barcode</label><input id="master-bc-inp" type="text" class="input mono" placeholder="Contoh: 8997236030012" value="' + esc(editingMasterItem ? editingMasterItem.barcode : '') + '" autocomplete="off" /></div>' +
+      '<div class="field span-2"><label for="master-nama-inp">Nama Produk <span style="color:var(--accent)">*</span></label><input id="master-nama-inp" type="text" class="input" required placeholder="Contoh: Scarlett Body Lotion Romansa" value="' + esc(editingMasterItem ? editingMasterItem.nama : '') + '" autocomplete="off" /></div>' +
+      '<div class="field span-2"><label for="master-kat-inp">Kategori (Opsional)</label><input id="master-kat-inp" type="text" class="input" placeholder="Kosongkan untuk deteksi otomatis (mis. Body Lotion)" value="' + esc(editingMasterItem && editingMasterItem.kategori ? editingMasterItem.kategori : '') + '" autocomplete="off" /></div>' +
+      '</div>' +
+      '<p class="form-hint" style="margin:0 0 12px">Mode 1 Data: hanya menambahkan atau memperbarui <strong>1 barang</strong>. Kolom bertanda * wajib diisi.</p>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+      '<button type="submit" class="btn btn-primary">' + (editingMasterItem ? 'Simpan Perubahan' : 'Tambah 1 Master Barang') + '</button>' +
+      (editingMasterItem ? '<button type="button" class="btn" id="btn-cancel-master-edit">Batal Edit</button>' : '') +
+      '</div></form>';
+  }
+  html += '</div>';
+
+  // --- CARD MASTER LOKASI ---
+  html += '<div class="card' + (editingLokasiVal !== null ? ' masuk-edit-card' : '') + '">' +
+    '<div class="card-header">' +
+    '<h2 class="card-title">' + (editingLokasiVal !== null ? 'Edit 1 Master Lokasi' : (lokasiMode === 'bulk' ? 'Bulk Upload Master Lokasi' : 'Upload 1 Master Lokasi')) + '</h2>' +
+    (editingLokasiVal !== null
+      ? '<span class="badge badge-warn">Mode Edit (1 Data)</span>'
+      : '<div class="seg-group" role="tablist" aria-label="Mode input Master Lokasi">' +
+        '<button type="button" class="seg-btn' + (lokasiMode === 'single' ? ' active' : '') + '" data-lokasi-mode="single">1 Data</button>' +
+        '<button type="button" class="seg-btn' + (lokasiMode === 'bulk' ? ' active' : '') + '" data-lokasi-mode="bulk">Bulk Upload</button>' +
+        '</div>') +
+    '</div>';
+
+  if (lokasiMode === 'bulk') {
+    html += '<div class="field" style="margin-bottom:10px">' +
+      '<label for="bulk-lokasi-file">Unggah File Excel / CSV (.xlsx, .xls, .csv, .txt)</label>' +
+      '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+      '<input id="bulk-lokasi-file" type="file" accept=".xlsx,.xls,.csv,.tsv,.txt" style="display:none" />' +
+      '<button type="button" class="btn btn-sm" id="btn-bulk-lokasi-file">Pilih File Bulk Lokasi</button>' +
+      '<span class="muted" style="font-size:12px">Atau tempel banyak baris di bawah</span>' +
+      '</div></div>' +
+      '<div class="field" style="margin-bottom:10px">' +
+      '<label for="paste-lokasi-bulk">Tempel Daftar Lokasi (Satu Lokasi Per Baris)</label>' +
+      '<textarea id="paste-lokasi-bulk" class="input" placeholder="RAK-A1\nRAK-A2\nRAK-B1\nSTAGING"></textarea>' +
+      '</div>' +
+      '<div class="field" style="margin-bottom:12px">' +
+      '<label for="bulk-lokasi-action">Mode Penyimpanan Bulk</label>' +
+      '<select id="bulk-lokasi-action" class="input">' +
+      '<option value="append">Tambah &amp; Gabung ke Lokasi Existing (Lewati Duplikat)</option>' +
+      '<option value="replace">Timpa Seluruh Master Lokasi Lama</option>' +
+      '</select>' +
+      '</div>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+      '<button type="button" class="btn btn-primary" id="btn-bulk-lokasi-submit">Proses Bulk Master Lokasi</button>' +
+      '</div>';
+  } else {
+    html += '<form id="form-lokasi-item" novalidate>' +
+      '<div class="field" style="margin-bottom:12px">' +
+      '<label for="lokasi-nama-inp">Nama / Kode Lokasi <span style="color:var(--accent)">*</span></label>' +
+      '<input id="lokasi-nama-inp" type="text" class="input mono" required placeholder="Contoh: RAK-A1 atau STAGING" value="' + esc(editingLokasiVal !== null ? editingLokasiVal : '') + '" autocomplete="off" />' +
+      '</div>' +
+      '<p class="form-hint" style="margin:0 0 12px">Mode 1 Data: hanya menambahkan atau memperbarui <strong>1 lokasi</strong> (otomatis huruf besar &amp; dirapikan).</p>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+      '<button type="submit" class="btn btn-primary">' + (editingLokasiVal !== null ? 'Simpan Perubahan' : 'Tambah 1 Master Lokasi') + '</button>' +
+      (editingLokasiVal !== null ? '<button type="button" class="btn" id="btn-cancel-lokasi-edit">Batal Edit</button>' : '') +
+      '</div></form>';
+  }
+  html += '</div></div>';
+
+  // Daftar Master Barang & Master Lokasi Tersimpan
+  function getFilteredMasterRows() {
+    var masterQ = (appState.masterSearch || '').trim().toUpperCase();
+    return masterList.map(function (m, idx) {
+      return { item: m, idx: idx };
+    }).filter(function (entry) {
+      if (!masterQ) return true;
+      var m = entry.item;
+      return [m.barcode, m.sku, m.nama, inferProductCategory(m.nama, m.kategori)].join(' ').toUpperCase().indexOf(masterQ) >= 0;
+    });
+  }
+
+  function buildMasterTbodyHtml(rowsWithIdx: Array<{ item: any; idx: number }>) {
+    if (!rowsWithIdx.length) {
+      return '<tr><td colspan="5" class="muted" style="text-align:center;padding:20px">' + (masterList.length ? 'Tidak ada barang yang cocok dengan pencarian.' : 'Belum ada Master Barang.') + '</td></tr>';
+    }
+    return rowsWithIdx.map(function (entry) {
+      var m = entry.item;
+      var isEditing = appState.masterEditIdx === entry.idx;
+      return '<tr' + (isEditing ? ' class="tr-highlight"' : '') + '>' +
+        '<td class="mono">' + esc(m.barcode || '-') + '</td>' +
+        '<td class="mono">' + esc(m.sku) + '</td>' +
+        '<td>' + esc(m.nama) + '</td>' +
+        '<td>' + esc(inferProductCategory(m.nama, m.kategori)) + '</td>' +
+        '<td class="right" style="white-space:nowrap">' +
+        '<button type="button" class="btn btn-sm" data-edit-master-idx="' + entry.idx + '">' + (isEditing ? 'Sedang Diedit' : 'Edit') + '</button> ' +
+        '<button type="button" class="btn btn-sm btn-danger" data-del-master-idx="' + entry.idx + '">Hapus</button>' +
+        '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  function getFilteredLokasiRows() {
+    var lokQ = (appState.lokasiSearch || '').trim().toUpperCase();
+    return lokasiList.map(function (l, idx) {
+      return { lok: String(l || ''), idx: idx };
+    }).filter(function (entry) {
+      if (!lokQ) return true;
+      return entry.lok.toUpperCase().indexOf(lokQ) >= 0;
+    });
+  }
+
+  function buildLokasiTbodyHtml(rowsWithIdx: Array<{ lok: string; idx: number }>) {
+    if (!rowsWithIdx.length) {
+      return '<tr><td colspan="2" class="muted" style="text-align:center;padding:20px">' + (lokasiList.length ? 'Tidak ada lokasi yang cocok dengan pencarian.' : 'Belum ada Master Lokasi.') + '</td></tr>';
+    }
+    return rowsWithIdx.map(function (entry) {
+      var isEditing = appState.lokasiEditIdx === entry.idx;
+      return '<tr' + (isEditing ? ' class="tr-highlight"' : '') + '>' +
+        '<td><span class="masuk-loc-pill">' + esc(entry.lok) + '</span></td>' +
+        '<td class="right" style="white-space:nowrap">' +
+        '<button type="button" class="btn btn-sm" data-edit-lokasi-idx="' + entry.idx + '">' + (isEditing ? 'Sedang Diedit' : 'Edit') + '</button> ' +
+        '<button type="button" class="btn btn-sm btn-danger" data-del-lokasi-idx="' + entry.idx + '">Hapus</button>' +
+        '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  var masterRowsWithIdx = getFilteredMasterRows();
+  var lokasiRowsWithIdx = getFilteredLokasiRows();
+
+  html += '<div class="grid-2">' +
+    '<div class="card"><div class="card-header"><h2 class="card-title">Master Barang Tersimpan</h2>' +
+    '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+    '<span class="badge badge-neutral" id="master-count-badge">' + fmtNum(masterRowsWithIdx.length) + '/' + fmtNum(masterList.length) + '</span>' +
+    '<button type="button" class="btn btn-sm" id="copy-master-btn">Salin TSV</button>' +
+    '</div></div>' +
+    '<div class="toolbar" style="margin-bottom:10px">' +
+    '<div class="scan-row" style="width:100%">' +
+    '<div class="search-wrap" style="max-width:none;flex:1"><input id="search-master" type="search" class="input" placeholder="Cari barcode, SKU, nama produk, kategori…" value="' + esc(appState.masterSearch || '') + '" /><span class="search-kbd">/</span></div>' +
+    '<button type="button" class="btn btn-sm" id="master-search-clear"' + (appState.masterSearch ? '' : ' style="display:none"') + '>Hapus Cari</button>' +
+    '</div>' +
+    '</div>' +
+    '<div class="table-wrap" style="max-height:380px"><table><thead><tr><th>Barcode</th><th>SKU</th><th>Nama Produk</th><th>Kategori</th><th class="right">Aksi</th></tr></thead><tbody id="master-table-body">' +
+    buildMasterTbodyHtml(masterRowsWithIdx) +
+    '</tbody></table></div></div>' +
+
+    '<div class="card"><div class="card-header"><h2 class="card-title">Master Lokasi Tersimpan</h2>' +
+    '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+    '<span class="badge badge-neutral" id="lokasi-count-badge">' + fmtNum(lokasiRowsWithIdx.length) + '/' + fmtNum(lokasiList.length) + '</span>' +
+    '<button type="button" class="btn btn-sm" id="copy-lokasi-btn">Salin TSV</button>' +
+    '</div></div>' +
+    '<div class="toolbar" style="margin-bottom:10px">' +
+    '<div class="scan-row" style="width:100%">' +
+    '<div class="search-wrap" style="max-width:none;flex:1"><input id="search-lokasi" type="search" class="input" placeholder="Cari kode atau nama lokasi…" value="' + esc(appState.lokasiSearch || '') + '" /></div>' +
+    '<button type="button" class="btn btn-sm" id="lokasi-search-clear"' + (appState.lokasiSearch ? '' : ' style="display:none"') + '>Hapus Cari</button>' +
+    '</div>' +
+    '</div>' +
+    '<div class="table-wrap" style="max-height:380px"><table><thead><tr><th>Lokasi</th><th class="right">Aksi</th></tr></thead><tbody id="lokasi-table-body">' +
+    buildLokasiTbodyHtml(lokasiRowsWithIdx) +
+    '</tbody></table></div></div></div>';
+
+  // --- CARD MASTER SUPPLIER ---
+  var allSuppliers = getAllSuppliers(d);
+  var customSupplierSet = new Set(
+    (Array.isArray(d.suppliers) ? d.suppliers : []).map(normalizeSupplierName)
+  );
+  var supplierRowsHtml = allSuppliers.map(function (sup, idx) {
+    var isBuiltIn = isDefaultSupplier(sup);
+    var isCustom = !isBuiltIn && customSupplierSet.has(normalizeSupplierName(sup));
+    return '<tr>' +
+      '<td class="num">' + (idx + 1) + '</td>' +
+      '<td><strong>' + esc(sup) + '</strong></td>' +
+      '<td>' + (isBuiltIn
+        ? '<span class="badge badge-neutral">Bawaan</span>'
+        : (isCustom ? '<span class="badge badge-info">Tambahan</span>' : '<span class="badge badge-neutral">Riwayat</span>')) + '</td>' +
+      '<td class="right">' +
+      (isCustom
+        ? '<button type="button" class="btn btn-sm btn-danger" data-del-supplier="' + esc(sup) + '">Hapus</button>'
+        : '<span class="muted" style="font-size:11.5px">-</span>') +
+      '</td>' +
+      '</tr>';
+  }).join('');
+
+  html += '<div class="card"><div class="card-header"><h2 class="card-title">Master Supplier</h2>' +
+    '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+    '<span class="badge badge-neutral">' + fmtNum(allSuppliers.length) + ' supplier</span>' +
+    '<button type="button" class="btn btn-sm" id="copy-supplier-btn">Salin TSV</button>' +
+    '</div></div>' +
+    '<form id="form-supplier-item" novalidate style="margin-bottom:12px">' +
+    '<div class="field" style="margin-bottom:6px">' +
+    '<label for="supplier-nama-inp">Tambah Supplier Baru <span style="color:var(--accent)">*</span></label>' +
+    '<div class="scan-row">' +
+    '<input id="supplier-nama-inp" type="text" class="input" maxlength="128" placeholder="Contoh: PT MAJU BERSAMA" autocomplete="off" required />' +
+    '<button type="submit" class="btn btn-primary">Tambah Supplier</button>' +
+    '</div></div>' +
+    '<p class="form-hint" style="margin:0">Supplier baru otomatis dirapikan ke huruf besar dan langsung muncul di pilihan Supplier pada halaman Surat Jalan.</p>' +
+    '</form>' +
+    '<div class="table-wrap" style="max-height:280px"><table><thead><tr><th style="width:44px">No</th><th>Nama Supplier</th><th>Jenis</th><th class="right">Aksi</th></tr></thead><tbody id="supplier-table-body">' +
+    supplierRowsHtml +
+    '</tbody></table></div></div>';
+
+  // Impor Spreadsheet (.xlsx) & Stok Awal
+  html += '<div class="grid-2">' +
+    '<div class="card"><div class="card-header"><h2 class="card-title">Impor Spreadsheet (.xlsx) ke ' + esc(getWhMeta(appState.W.cur).nama) + '</h2></div>' +
     '<div id="xlsx-dropzone" class="dropzone" tabindex="0">' +
     '<strong>Klik untuk memilih file .xlsx</strong> atau seret file ke area ini' +
     '<p class="muted" style="margin:6px 0 0;font-size:12.5px">Sheet yang dibaca: Master Barang, Master Lokasi, STOCK CONFIG (B2), OPENING_GP1_30SEP, ALL STOCK, Barang Masuk (kolom Batch &amp; Exp opsional), Barang Keluar, Perpindahan Lokasi, serta sheet opsional Expire / Batch Expire &amp; Defect.</p>' +
     '<input id="xlsx-file-input" type="file" accept=".xlsx,.xls" style="display:none" />' +
-    '</div></div>';
-
-  html += '<div class="grid-3">' +
-    '<div class="card"><div class="card-header"><h2 class="card-title">Tempel Master Barang</h2><span class="badge badge-neutral">' + d.master.length + '</span></div>' +
-    '<p class="muted" style="font-size:12px;margin-top:0">Format per baris (Tab / Koma): <code>Barcode, SKU, Nama[, Kategori]</code></p>' +
-    '<textarea id="paste-master" class="input" placeholder="8997236030012\t5000011\tScarlett Body Lotion Romansa\tBody Lotion"></textarea>' +
-    '<div style="margin-top:10px;display:flex;gap:8px"><button type="button" class="btn btn-primary btn-sm" id="btn-imp-master">Terapkan (Timpa)</button></div></div>' +
-
-    '<div class="card"><div class="card-header"><h2 class="card-title">Tempel Master Lokasi</h2><span class="badge badge-neutral">' + d.lokasi.length + '</span></div>' +
-    '<p class="muted" style="font-size:12px;margin-top:0">Satu nama lokasi per baris (otomatis huruf besar &amp; dirapikan).</p>' +
-    '<textarea id="paste-lokasi" class="input" placeholder="RAK-A1\nRAK-A2\nSTAGING"></textarea>' +
-    '<div style="margin-top:10px;display:flex;gap:8px"><button type="button" class="btn btn-primary btn-sm" id="btn-imp-lokasi">Terapkan (Timpa)</button></div></div>' +
+    '</div></div>' +
 
     '<div class="card"><div class="card-header"><h2 class="card-title">Tempel Stok Awal</h2><span class="badge badge-neutral">' + d.opening.length + '</span></div>' +
     '<p class="muted" style="font-size:12px;margin-top:0">Format per baris: <code>Lokasi, Barcode, SKU, Nama, Qty</code></p>' +
     '<textarea id="paste-opening" class="input" placeholder="RAK-A1\t8997236030012\t5000011\tScarlett Romansa\t120"></textarea>' +
     '<div style="margin-top:10px;display:flex;gap:8px"><button type="button" class="btn btn-primary btn-sm" id="btn-imp-opening">Terapkan (Timpa)</button></div></div>' +
     '</div>';
-
-  // Pratinjau Master Barang & Lokasi
-  var masterQ = (appState.masterSearch || '').trim().toUpperCase();
-  var masterRowsWithIdx = (d.master || []).map(function (m, idx) {
-    return { item: m, idx: idx };
-  }).filter(function (entry) {
-    if (!masterQ) return true;
-    var m = entry.item;
-    return [m.barcode, m.sku, m.nama, inferProductCategory(m.nama, m.kategori)].join(' ').toUpperCase().indexOf(masterQ) >= 0;
-  });
-
-  html += '<div class="grid-2">' +
-    '<div class="card"><div class="card-header"><h2 class="card-title">Master Barang Tersimpan</h2>' +
-    '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
-    '<span class="badge badge-neutral">' + fmtNum(masterRowsWithIdx.length) + '/' + fmtNum(d.master.length) + '</span>' +
-    '<button type="button" class="btn btn-sm" id="copy-master-btn">Salin TSV</button>' +
-    '</div></div>' +
-    '<div class="toolbar" style="margin-bottom:10px">' +
-    '<div class="search-wrap" style="max-width:none"><input id="search-master" type="search" class="input" placeholder="Cari barcode, SKU, nama produk, kategori…" value="' + esc(appState.masterSearch || '') + '" /><span class="search-kbd">/</span></div>' +
-    '</div>' +
-    '<div class="table-wrap" style="max-height:360px"><table><thead><tr><th>Barcode</th><th>SKU</th><th>Nama Produk</th><th>Kategori</th><th class="right">Aksi</th></tr></thead><tbody>' +
-    (masterRowsWithIdx.length ? masterRowsWithIdx.map(function (entry) {
-      var m = entry.item;
-      return '<tr>' +
-        '<td class="mono">' + esc(m.barcode) + '</td>' +
-        '<td class="mono">' + esc(m.sku) + '</td>' +
-        '<td>' + esc(m.nama) + '</td>' +
-        '<td>' + esc(inferProductCategory(m.nama, m.kategori)) + '</td>' +
-        '<td class="right"><button type="button" class="btn btn-sm btn-danger" data-del-master-idx="' + entry.idx + '">Hapus</button></td>' +
-        '</tr>';
-    }).join('') : '<tr><td colspan="5" class="muted" style="text-align:center">' + (d.master.length ? 'Tidak ada barang yang cocok dengan pencarian.' : 'Belum ada Master Barang.') + '</td></tr>') +
-    '</tbody></table></div></div>' +
-
-    '<div class="card"><div class="card-header"><h2 class="card-title">Master Lokasi Tersimpan</h2><button type="button" class="btn btn-sm" id="copy-lokasi-btn">Salin TSV</button></div>' +
-    '<div class="table-wrap" style="max-height:360px"><table><thead><tr><th>Lokasi</th></tr></thead><tbody>' +
-    (d.lokasi.length ? d.lokasi.map(function (l) {
-      return '<tr><td>' + esc(l) + '</td></tr>';
-    }).join('') : '<tr><td class="muted" style="text-align:center">Belum ada Master Lokasi.</td></tr>') +
-    '</tbody></table></div></div></div>';
 
   root.innerHTML = html;
 
@@ -288,65 +863,522 @@ export function renderMasterImpor(root, d) {
     };
   }
 
-  var searchMasterEl = byId('search-master');
-  if (searchMasterEl) {
-    searchMasterEl.addEventListener('input', function (e) {
-      appState.masterSearch = targetEl(e).value;
-      renderApp();
-      var s = byId('search-master');
-      if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+  function getLocationUsage(whData: any, targetLoc: string) {
+    var want = normLoc(targetLoc);
+    if (!want) return { total: 0, details: [] as string[] };
+    var c = {
+      opening: 0,
+      allstock: 0,
+      masuk: 0,
+      keluar: 0,
+      pindah: 0,
+      defect: 0,
+      batches: 0
+    };
+    (whData.opening || []).forEach(function (r) { if (normLoc(r.lok) === want) c.opening++; });
+    (whData.allstock || []).forEach(function (r) { if (normLoc(r.lok) === want) c.allstock++; });
+    (whData.masuk || []).forEach(function (r) { if (normLoc(r.lok) === want) c.masuk++; });
+    (whData.keluar || []).forEach(function (r) { if (normLoc(r.lok) === want) c.keluar++; });
+    (whData.pindah || []).forEach(function (r) {
+      if (normLoc(r.dari) === want || normLoc(r.ke) === want) c.pindah++;
     });
+    (whData.defect || []).forEach(function (r) { if (normLoc(r.lok) === want) c.defect++; });
+    (whData.batches || []).forEach(function (r) { if (normLoc(r.lok) === want) c.batches++; });
+
+    var details: string[] = [];
+    if (c.opening) details.push(c.opening + ' Stok Awal');
+    if (c.allstock) details.push(c.allstock + ' Snapshot ALL STOCK');
+    if (c.masuk) details.push(c.masuk + ' Barang Masuk');
+    if (c.keluar) details.push(c.keluar + ' Barang Keluar');
+    if (c.pindah) details.push(c.pindah + ' Perpindahan');
+    if (c.defect) details.push(c.defect + ' Defect');
+    if (c.batches) details.push(c.batches + ' Batch Expire');
+    return {
+      total: c.opening + c.allstock + c.masuk + c.keluar + c.pindah + c.defect + c.batches,
+      details: details
+    };
   }
 
-  root.querySelectorAll('[data-del-master-idx]').forEach(function (btn) {
+  // Toggle Single <-> Bulk Mode (Master Barang & Master Lokasi)
+  root.querySelectorAll('[data-master-mode]').forEach(function (btn) {
     btn.addEventListener('click', function () {
-      var idx = Number(btn.getAttribute('data-del-master-idx'));
-      var dNow = curData();
-      var target = (dNow.master || [])[idx];
-      if (!target) return;
+      appState.masterInputMode = btn.getAttribute('data-master-mode') === 'bulk' ? 'bulk' : 'single';
+      renderApp();
+    });
+  });
 
-      var usage = getMasterItemTransactionUsage(dNow, target);
-      if (usage.total > 0) {
-        showToast('Tidak dapat menghapus: barang sudah memiliki riwayat transaksi', 'err');
-        confirmDialog(
-          'Penghapusan Ditolak',
-          '<p style="margin:0 0 8px">Item <strong>' + esc(target.nama || target.sku || target.barcode) + '</strong> (<span class="mono">' + esc(target.sku || target.barcode) + '</span>) tidak dapat dihapus dari Master Data karena sudah memiliki <strong>' + fmtNum(usage.total) + ' riwayat transaksi</strong>:</p>' +
-          '<p class="muted" style="margin:0">' + esc(usage.details.join(' · ')) + '</p>',
-          null,
-          false
-        );
+  root.querySelectorAll('[data-lokasi-mode]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      appState.lokasiInputMode = btn.getAttribute('data-lokasi-mode') === 'bulk' ? 'bulk' : 'single';
+      renderApp();
+    });
+  });
+
+  // Bulk helpers (file + paste)
+  function executeBulkMasterSave(parsedRows: SingleMasterPayload[], saveMode: 'append' | 'replace') {
+    var applyFn = function () {
+      var latest = curData();
+      var res = bulkImportMasterItems(latest, parsedRows, saveMode);
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memproses bulk Master Barang.', 'err');
         return;
       }
+      try {
+        writeWarehouseData(appState.W.cur, latest);
+        appState.masterEditIdx = null;
+        var summaryParts = [res.added + ' Master Barang disimpan (Total: ' + fmtNum(res.totalNow) + ')'];
+        if (res.skippedDup) summaryParts.push(res.skippedDup + ' duplikat dilewati');
+        if (res.skippedInvalid) summaryParts.push(res.skippedInvalid + ' baris tidak valid dilewati');
+        showToast(summaryParts.join(' · '), 'ok');
+        renderApp();
+      } catch (err: any) {
+        showToast('Gagal menyimpan bulk Master Barang: ' + ((err && err.message) || 'Terjadi kesalahan'), 'err');
+      }
+    };
 
+    if (saveMode === 'replace') {
       confirmDialog(
-        'Konfirmasi Hapus Master Barang',
-        '<p style="margin:0 0 8px">Anda yakin ingin menghapus barang berikut dari Master Data gudang aktif?</p>' +
-        '<div class="inline-alert warn" style="margin:0">' +
-        '<strong>' + esc(target.nama || '-') + '</strong><br/>' +
-        'SKU: <span class="mono">' + esc(target.sku || '-') + '</span> · Barcode: <span class="mono">' + esc(target.barcode || '-') + '</span>' +
-        '</div>',
-        function () {
-          var latest = curData();
-          var curItem = (latest.master || [])[idx];
-          if (!curItem || normSku(curItem.sku) !== normSku(target.sku) || normBarcode(curItem.barcode) !== normBarcode(target.barcode)) {
-            showToast('Daftar Master berubah, silakan pilih ulang item', 'warn');
-            renderApp();
-            return;
-          }
-          var latestUsage = getMasterItemTransactionUsage(latest, curItem);
-          if (latestUsage.total > 0) {
-            showToast('Gagal hapus: barang memiliki riwayat transaksi (' + latestUsage.details.join(', ') + ')', 'err');
-            renderApp();
-            return;
-          }
-          latest.master.splice(idx, 1);
-          writeWarehouseData(appState.W.cur, latest);
-          showToast('Item "' + (curItem.nama || curItem.sku || curItem.barcode) + '" dihapus dari Master Data', 'ok');
-          renderApp();
-        },
+        'Timpa Seluruh Master Barang?',
+        '<p style="margin:0">Mode <strong>Timpa</strong> akan mengganti seluruh daftar Master Barang gudang aktif (' + fmtNum(masterList.length) + ' item saat ini) dengan data hasil unggahan baru. Lanjutkan?</p>',
+        applyFn,
         true
       );
+      return;
+    }
+    applyFn();
+  }
+
+  function executeBulkLokasiSave(rawLocs: string[], saveMode: 'append' | 'replace') {
+    var applyFn = function () {
+      var latest = curData();
+      var res = bulkImportMasterLocations(latest, rawLocs, saveMode);
+      if (!res.ok) {
+        showToast(res.error || 'Gagal memproses bulk Master Lokasi.', 'err');
+        return;
+      }
+      try {
+        writeWarehouseData(appState.W.cur, latest);
+        appState.lokasiEditIdx = null;
+        var summaryParts = [res.added + ' Master Lokasi disimpan (Total: ' + fmtNum(res.totalNow) + ')'];
+        if (res.skippedDup) summaryParts.push(res.skippedDup + ' sudah ada/duplikat');
+        if (res.skippedInvalid) summaryParts.push(res.skippedInvalid + ' baris kosong dilewati');
+        showToast(summaryParts.join(' · '), 'ok');
+        renderApp();
+      } catch (err: any) {
+        showToast('Gagal menyimpan bulk Master Lokasi: ' + ((err && err.message) || 'Terjadi kesalahan'), 'err');
+      }
+    };
+
+    if (saveMode === 'replace') {
+      confirmDialog(
+        'Timpa Seluruh Master Lokasi?',
+        '<p style="margin:0">Mode <strong>Timpa</strong> akan mengganti seluruh daftar Master Lokasi gudang aktif (' + fmtNum(lokasiList.length) + ' lokasi saat ini) dengan daftar lokasi baru. Lanjutkan?</p>',
+        applyFn,
+        true
+      );
+      return;
+    }
+    applyFn();
+  }
+
+  function readBulkSpreadsheetOrTextFile(file: File, kind: 'master' | 'lokasi', onAoa: (aoa: any[][]) => void) {
+    var nameLower = (file.name || '').toLowerCase();
+    var isExcel = /\.(xlsx|xls)$/.test(nameLower);
+    if (isExcel) {
+      if (typeof window.XLSX === 'undefined') {
+        showToast('Pustaka Excel (SheetJS) belum termuat. Gunakan file CSV/TXT atau tempel teks langsung.', 'err');
+        return;
+      }
+      var reader = new FileReader();
+      reader.onload = function (ev) {
+        try {
+          var wb = window.XLSX.read(new Uint8Array(ev.target!.result as ArrayBuffer), { type: 'array' });
+          var targetSheetName = wb.SheetNames.find(function (sName: string) {
+            return sName.trim().toUpperCase() === (kind === 'master' ? 'MASTER BARANG' : 'MASTER LOKASI');
+          }) || wb.SheetNames[0];
+          var sheet = wb.Sheets[targetSheetName];
+          var aoa = window.XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: '' }) as any[][];
+          onAoa(aoa);
+        } catch (err: any) {
+          showToast('Gagal membaca file Excel: ' + ((err && err.message) || 'format tidak valid'), 'err');
+        }
+      };
+      reader.readAsArrayBuffer(file);
+      return;
+    }
+
+    var textReader = new FileReader();
+    textReader.onload = function (ev) {
+      try {
+        var content = String(ev.target!.result || '');
+        var aoa = parseDelimitedLines(content);
+        onAoa(aoa);
+      } catch (err: any) {
+        showToast('Gagal membaca file teks/CSV: ' + ((err && err.message) || 'format tidak valid'), 'err');
+      }
+    };
+    textReader.readAsText(file);
+  }
+
+  // Bulk Master Barang actions
+  byId('btn-bulk-master-file')?.addEventListener('click', function () {
+    byId('bulk-master-file')?.click();
+  });
+  byId('bulk-master-file')?.addEventListener('change', function () {
+    var fileInpEl = byId('bulk-master-file') as HTMLInputElement | null;
+    if (!fileInpEl || !fileInpEl.files || !fileInpEl.files[0]) return;
+    var f = fileInpEl.files[0];
+    fileInpEl.value = '';
+    var actionSel = byId('bulk-master-action') as HTMLSelectElement | null;
+    var saveMode: 'append' | 'replace' = actionSel && actionSel.value === 'replace' ? 'replace' : 'append';
+    readBulkSpreadsheetOrTextFile(f, 'master', function (aoa) {
+      var parsed = parseMasterBulkRowsFromAoa(aoa);
+      if (!parsed.length) {
+        showToast('Tidak ditemukan data Master Barang di file "' + f.name + '"', 'err');
+        return;
+      }
+      executeBulkMasterSave(parsed, saveMode);
     });
+  });
+
+  byId('btn-bulk-master-submit')?.addEventListener('click', function () {
+    var ta = byId('paste-master-bulk') as HTMLTextAreaElement | null;
+    var actionSel = byId('bulk-master-action') as HTMLSelectElement | null;
+    var saveMode: 'append' | 'replace' = actionSel && actionSel.value === 'replace' ? 'replace' : 'append';
+    var lines = parseDelimitedLines(ta ? ta.value : '');
+    if (!lines.length) {
+      showToast('Tempel minimal 1 baris data Master Barang terlebih dahulu.', 'err');
+      if (ta) ta.focus();
+      return;
+    }
+    var parsed: SingleMasterPayload[] = lines.map(function (cols) {
+      return {
+        barcode: String(cols[0] || ''),
+        sku: String(cols[1] || ''),
+        nama: String(cols[2] || ''),
+        kategori: String(cols[3] || '')
+      };
+    });
+    executeBulkMasterSave(parsed, saveMode);
+  });
+
+  // Bulk Master Lokasi actions
+  byId('btn-bulk-lokasi-file')?.addEventListener('click', function () {
+    byId('bulk-lokasi-file')?.click();
+  });
+  byId('bulk-lokasi-file')?.addEventListener('change', function () {
+    var fileInpEl = byId('bulk-lokasi-file') as HTMLInputElement | null;
+    if (!fileInpEl || !fileInpEl.files || !fileInpEl.files[0]) return;
+    var f = fileInpEl.files[0];
+    fileInpEl.value = '';
+    var actionSel = byId('bulk-lokasi-action') as HTMLSelectElement | null;
+    var saveMode: 'append' | 'replace' = actionSel && actionSel.value === 'replace' ? 'replace' : 'append';
+    readBulkSpreadsheetOrTextFile(f, 'lokasi', function (aoa) {
+      var parsed = parseLokasiBulkFromAoa(aoa);
+      if (!parsed.length) {
+        showToast('Tidak ditemukan data Master Lokasi di file "' + f.name + '"', 'err');
+        return;
+      }
+      executeBulkLokasiSave(parsed, saveMode);
+    });
+  });
+
+  byId('btn-bulk-lokasi-submit')?.addEventListener('click', function () {
+    var ta = byId('paste-lokasi-bulk') as HTMLTextAreaElement | null;
+    var actionSel = byId('bulk-lokasi-action') as HTMLSelectElement | null;
+    var saveMode: 'append' | 'replace' = actionSel && actionSel.value === 'replace' ? 'replace' : 'append';
+    var lines = parseDelimitedLines(ta ? ta.value : '');
+    if (!lines.length) {
+      showToast('Tempel minimal 1 baris lokasi terlebih dahulu.', 'err');
+      if (ta) ta.focus();
+      return;
+    }
+    var rawLocs: string[] = [];
+    lines.forEach(function (cols) {
+      cols.forEach(function (colVal) {
+        var trimmed = String(colVal || '').trim();
+        if (trimmed) rawLocs.push(trimmed);
+      });
+    });
+    executeBulkLokasiSave(rawLocs, saveMode);
+  });
+
+  // Submit Single Master Barang (Add / Edit 1 record)
+  byId('form-master-item')?.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var skuInp = byId('master-sku-inp') as HTMLInputElement | null;
+    var bcInp = byId('master-bc-inp') as HTMLInputElement | null;
+    var namaInp = byId('master-nama-inp') as HTMLInputElement | null;
+    var katInp = byId('master-kat-inp') as HTMLInputElement | null;
+
+    var latest = curData();
+    var res = upsertSingleMasterItem(
+      latest,
+      {
+        sku: skuInp ? skuInp.value : '',
+        barcode: bcInp ? bcInp.value : '',
+        nama: namaInp ? namaInp.value : '',
+        kategori: katInp ? katInp.value : ''
+      },
+      appState.masterEditIdx,
+      editingMasterSnapshot
+    );
+
+    if (res.ok === false) {
+      showToast(res.error, 'err');
+      if (res.error.indexOf('SKU') >= 0 && skuInp) skuInp.focus();
+      else if (res.error.indexOf('Nama Produk') >= 0 && namaInp) namaInp.focus();
+      else if (res.error.indexOf('Barcode') >= 0 && bcInp) bcInp.focus();
+      return;
+    }
+
+    try {
+      writeWarehouseData(appState.W.cur, latest);
+      appState.masterEditIdx = null;
+      showToast(
+        res.mode === 'edit'
+          ? '1 Master Barang berhasil diperbarui: ' + res.item.nama
+          : '1 Master Barang baru berhasil ditambahkan: ' + res.item.nama,
+        'ok'
+      );
+      renderApp();
+    } catch (err: any) {
+      showToast('Gagal menyimpan Master Barang: ' + ((err && err.message) || 'Terjadi kesalahan'), 'err');
+    }
+  });
+
+  byId('btn-cancel-master-edit')?.addEventListener('click', function () {
+    appState.masterEditIdx = null;
+    renderApp();
+  });
+
+  // Submit Single Master Lokasi (Add / Edit 1 record)
+  byId('form-lokasi-item')?.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var locInp = byId('lokasi-nama-inp') as HTMLInputElement | null;
+    var latest = curData();
+    var res = upsertSingleMasterLocation(
+      latest,
+      locInp ? locInp.value : '',
+      appState.lokasiEditIdx,
+      editingLokasiVal
+    );
+
+    if (res.ok === false) {
+      showToast(res.error, 'err');
+      if (locInp) locInp.focus();
+      return;
+    }
+
+    try {
+      writeWarehouseData(appState.W.cur, latest);
+      appState.lokasiEditIdx = null;
+      showToast(
+        res.mode === 'edit'
+          ? '1 Master Lokasi berhasil diperbarui: ' + res.lokasi
+          : '1 Master Lokasi baru berhasil ditambahkan: ' + res.lokasi,
+        'ok'
+      );
+      renderApp();
+    } catch (err: any) {
+      showToast('Gagal menyimpan Master Lokasi: ' + ((err && err.message) || 'Terjadi kesalahan'), 'err');
+    }
+  });
+
+  byId('btn-cancel-lokasi-edit')?.addEventListener('click', function () {
+    appState.lokasiEditIdx = null;
+    renderApp();
+  });
+
+  function updateMasterTableInPlace() {
+    var filtered = getFilteredMasterRows();
+    var tbody = byId('master-table-body');
+    if (tbody) tbody.innerHTML = buildMasterTbodyHtml(filtered);
+    var badge = byId('master-count-badge');
+    if (badge) badge.textContent = fmtNum(filtered.length) + '/' + fmtNum(masterList.length);
+    var clr = byId('master-search-clear');
+    if (clr) clr.style.display = appState.masterSearch ? '' : 'none';
+  }
+
+  function updateLokasiTableInPlace() {
+    var filtered = getFilteredLokasiRows();
+    var tbody = byId('lokasi-table-body');
+    if (tbody) tbody.innerHTML = buildLokasiTbodyHtml(filtered);
+    var badge = byId('lokasi-count-badge');
+    if (badge) badge.textContent = fmtNum(filtered.length) + '/' + fmtNum(lokasiList.length);
+    var clr = byId('lokasi-search-clear');
+    if (clr) clr.style.display = appState.lokasiSearch ? '' : 'none';
+  }
+
+  byId('search-master')?.addEventListener('input', function (e) {
+    appState.masterSearch = targetEl(e).value;
+    updateMasterTableInPlace();
+  });
+
+  byId('master-search-clear')?.addEventListener('click', function () {
+    appState.masterSearch = '';
+    var s = byId('search-master') as HTMLInputElement | null;
+    if (s) { s.value = ''; s.focus(); }
+    updateMasterTableInPlace();
+  });
+
+  byId('search-lokasi')?.addEventListener('input', function (e) {
+    appState.lokasiSearch = targetEl(e).value;
+    updateLokasiTableInPlace();
+  });
+
+  byId('lokasi-search-clear')?.addEventListener('click', function () {
+    appState.lokasiSearch = '';
+    var s = byId('search-lokasi') as HTMLInputElement | null;
+    if (s) { s.value = ''; s.focus(); }
+    updateLokasiTableInPlace();
+  });
+
+  // Delegated actions for Master Barang table (Edit & Delete single item)
+  byId('master-table-body')?.addEventListener('click', function (e) {
+    var editBtn = (e.target as Element | null)?.closest('[data-edit-master-idx]');
+    if (editBtn) {
+      var editIdx = Number(editBtn.getAttribute('data-edit-master-idx'));
+      if (!masterList[editIdx]) return;
+      appState.masterEditIdx = editIdx;
+      appState.masterInputMode = 'single';
+      renderApp();
+      var skuEl = byId('master-sku-inp') as HTMLInputElement | null;
+      if (skuEl) {
+        skuEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        skuEl.focus();
+      }
+      return;
+    }
+
+    var delBtn = (e.target as Element | null)?.closest('[data-del-master-idx]');
+    if (!delBtn) return;
+    var idx = Number(delBtn.getAttribute('data-del-master-idx'));
+    var dNow = curData();
+    var target = (dNow.master || [])[idx];
+    if (!target) return;
+
+    var usage = getMasterItemTransactionUsage(dNow, target);
+    if (usage.total > 0) {
+      showToast('Tidak dapat menghapus: barang sudah memiliki riwayat transaksi', 'err');
+      confirmDialog(
+        'Penghapusan Ditolak',
+        '<p style="margin:0 0 8px">Item <strong>' + esc(target.nama || target.sku || target.barcode) + '</strong> (<span class="mono">' + esc(target.sku || target.barcode) + '</span>) tidak dapat dihapus dari Master Data karena sudah memiliki <strong>' + fmtNum(usage.total) + ' riwayat transaksi</strong>:</p>' +
+        '<p class="muted" style="margin:0">' + esc(usage.details.join(' · ')) + '</p>',
+        null,
+        false
+      );
+      return;
+    }
+
+    confirmDialog(
+      'Konfirmasi Hapus Master Barang',
+      '<p style="margin:0 0 8px">Anda yakin ingin menghapus 1 barang berikut dari Master Data gudang aktif?</p>' +
+      '<div class="inline-alert warn" style="margin:0">' +
+      '<strong>' + esc(target.nama || '-') + '</strong><br/>' +
+      'SKU: <span class="mono">' + esc(target.sku || '-') + '</span> · Barcode: <span class="mono">' + esc(target.barcode || '-') + '</span>' +
+      '</div>',
+      function () {
+        var latest = curData();
+        var curItem = (latest.master || [])[idx];
+        if (!curItem || normSku(curItem.sku) !== normSku(target.sku) || normBarcode(curItem.barcode) !== normBarcode(target.barcode)) {
+          showToast('Daftar Master berubah, silakan pilih ulang item', 'warn');
+          renderApp();
+          return;
+        }
+        var latestUsage = getMasterItemTransactionUsage(latest, curItem);
+        if (latestUsage.total > 0) {
+          showToast('Gagal hapus: barang memiliki riwayat transaksi (' + latestUsage.details.join(', ') + ')', 'err');
+          renderApp();
+          return;
+        }
+        latest.master.splice(idx, 1);
+        if (appState.masterEditIdx !== null) {
+          if (appState.masterEditIdx === idx) appState.masterEditIdx = null;
+          else if (appState.masterEditIdx > idx) appState.masterEditIdx -= 1;
+        }
+        try {
+          writeWarehouseData(appState.W.cur, latest);
+          showToast('Item "' + (curItem.nama || curItem.sku || curItem.barcode) + '" dihapus dari Master Data', 'ok');
+        } catch (err: any) {
+          showToast('Gagal menghapus Master Barang: ' + ((err && err.message) || 'Terjadi kesalahan'), 'err');
+        }
+        renderApp();
+      },
+      true
+    );
+  });
+
+  // Delegated actions for Master Lokasi table (Edit & Delete single item)
+  byId('lokasi-table-body')?.addEventListener('click', function (e) {
+    var editBtn = (e.target as Element | null)?.closest('[data-edit-lokasi-idx]');
+    if (editBtn) {
+      var editIdx = Number(editBtn.getAttribute('data-edit-lokasi-idx'));
+      if (lokasiList[editIdx] === undefined) return;
+      appState.lokasiEditIdx = editIdx;
+      appState.lokasiInputMode = 'single';
+      renderApp();
+      var locEl = byId('lokasi-nama-inp') as HTMLInputElement | null;
+      if (locEl) {
+        locEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        locEl.focus();
+      }
+      return;
+    }
+
+    var delBtn = (e.target as Element | null)?.closest('[data-del-lokasi-idx]');
+    if (!delBtn) return;
+    var idx = Number(delBtn.getAttribute('data-del-lokasi-idx'));
+    var dNow = curData();
+    var targetLoc = (dNow.lokasi || [])[idx];
+    if (!targetLoc) return;
+
+    var usage = getLocationUsage(dNow, targetLoc);
+    if (usage.total > 0) {
+      showToast('Tidak dapat menghapus: lokasi masih digunakan pada data stok/transaksi', 'err');
+      confirmDialog(
+        'Penghapusan Lokasi Ditolak',
+        '<p style="margin:0 0 8px">Lokasi <strong>' + esc(targetLoc) + '</strong> tidak dapat dihapus karena masih memiliki <strong>' + fmtNum(usage.total) + ' referensi stok/transaksi</strong>:</p>' +
+        '<p class="muted" style="margin:0">' + esc(usage.details.join(' · ')) + '</p>',
+        null,
+        false
+      );
+      return;
+    }
+
+    confirmDialog(
+      'Konfirmasi Hapus Master Lokasi',
+      '<p style="margin:0 0 8px">Anda yakin ingin menghapus 1 lokasi berikut dari Master Lokasi gudang aktif?</p>' +
+      '<div class="inline-alert warn" style="margin:0"><strong>' + esc(targetLoc) + '</strong></div>',
+      function () {
+        var latest = curData();
+        var curLoc = (latest.lokasi || [])[idx];
+        if (!curLoc || normLoc(curLoc) !== normLoc(targetLoc)) {
+          showToast('Daftar lokasi berubah, silakan pilih ulang lokasi', 'warn');
+          renderApp();
+          return;
+        }
+        var latestUsage = getLocationUsage(latest, curLoc);
+        if (latestUsage.total > 0) {
+          showToast('Gagal hapus: lokasi digunakan pada transaksi (' + latestUsage.details.join(', ') + ')', 'err');
+          renderApp();
+          return;
+        }
+        latest.lokasi.splice(idx, 1);
+        if (appState.lokasiEditIdx !== null) {
+          if (appState.lokasiEditIdx === idx) appState.lokasiEditIdx = null;
+          else if (appState.lokasiEditIdx > idx) appState.lokasiEditIdx -= 1;
+        }
+        try {
+          writeWarehouseData(appState.W.cur, latest);
+          showToast('Lokasi "' + curLoc + '" berhasil dihapus', 'ok');
+        } catch (err: any) {
+          showToast('Gagal menghapus lokasi: ' + ((err && err.message) || 'Terjadi kesalahan'), 'err');
+        }
+        renderApp();
+      },
+      true
+    );
   });
 
   var clearSum = byId('clear-imp-sum');
@@ -377,44 +1409,6 @@ export function renderMasterImpor(root, d) {
     }
   });
 
-  byId('btn-imp-master').addEventListener('click', function () {
-    var lines = parseDelimitedLines(byId('paste-master').value);
-    var items = [];
-    lines.forEach(function (cols) {
-      var bc = normBarcode(cols[0]);
-      var sku = normSku(cols[1]);
-      var nama = String(cols[2] || '').trim();
-      var kat = String(cols[3] || '').trim();
-      if (bc || sku) {
-        var mObj: Record<string, any> = { barcode: bc, sku: sku, nama: nama };
-        if (kat) mObj.kategori = kat;
-        items.push(mObj);
-      }
-    });
-    if (items.length === 0) { showToast('Tidak ada baris valid untuk Master Barang', 'warn'); return; }
-    var dNow = curData();
-    dNow.master = items;
-    writeWarehouseData(appState.W.cur, dNow);
-    showToast(items.length + ' Master Barang disimpan', 'ok');
-    renderApp();
-  });
-
-  byId('btn-imp-lokasi').addEventListener('click', function () {
-    var lines = parseDelimitedLines(byId('paste-lokasi').value);
-    var setL = new Set();
-    lines.forEach(function (cols) {
-      var l = normLoc(cols[0]);
-      if (l) setL.add(l);
-    });
-    var arr = Array.from(setL);
-    if (arr.length === 0) { showToast('Tidak ada lokasi valid', 'warn'); return; }
-    var dNow = curData();
-    dNow.lokasi = arr;
-    writeWarehouseData(appState.W.cur, dNow);
-    showToast(arr.length + ' Master Lokasi disimpan', 'ok');
-    renderApp();
-  });
-
   byId('btn-imp-opening').addEventListener('click', function () {
     var lines = parseDelimitedLines(byId('paste-opening').value);
     var items = [];
@@ -443,6 +1437,79 @@ export function renderMasterImpor(root, d) {
   byId('copy-lokasi-btn').addEventListener('click', function () {
     openCopyTSV('Salin Master Lokasi', ['Lokasi'], d.lokasi.map(function (l) { return [l]; }));
   });
+
+  byId('copy-supplier-btn').addEventListener('click', function () {
+    var sups = getAllSuppliers(curData());
+    openCopyTSV('Salin Master Supplier', ['Supplier'], sups.map(function (s) { return [s]; }));
+  });
+
+  var formSupplier = byId('form-supplier-item');
+  if (formSupplier) {
+    formSupplier.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var inp = byId('supplier-nama-inp') as HTMLInputElement | null;
+      var latest = curData();
+      var res = addSupplierToWarehouse(latest, inp ? inp.value : '');
+      if (res.ok === false) {
+        showToast(res.error, 'warn');
+        if (inp) inp.focus();
+        return;
+      }
+      try {
+        writeWarehouseData(appState.W.cur, latest);
+        showToast('Supplier "' + res.supplier + '" berhasil ditambahkan', 'ok');
+        renderApp();
+      } catch (err: any) {
+        showToast('Gagal menyimpan supplier: ' + ((err && err.message) || 'Terjadi kesalahan'), 'err');
+      }
+    });
+  }
+
+  var supBody = byId('supplier-table-body');
+  if (supBody) {
+    supBody.addEventListener('click', function (e) {
+      var clicked = targetEl(e);
+      var delBtn = clicked && clicked.closest ? clicked.closest('[data-del-supplier]') : null;
+      if (!delBtn) return;
+      var targetSup = delBtn.getAttribute('data-del-supplier') || '';
+      if (!targetSup) return;
+      var dNow = curData();
+      var normTarget = normalizeSupplierName(targetSup);
+      var refCount = 0;
+      (dNow.masuk || []).forEach(function (r) {
+        if (normalizeSupplierName(r && r.supplier) === normTarget) refCount++;
+      });
+      (dNow.inboundRegister || []).forEach(function (r) {
+        if (normalizeSupplierName(r && r.supplier) === normTarget) refCount++;
+      });
+      var usageNote = refCount > 0
+        ? '<p class="muted" style="margin:8px 0 0;font-size:12.5px">Catatan: Supplier ini tercatat di ' + fmtNum(refCount) + ' data riwayat transaksi/antrean, namun akan dihapus dari daftar pilihan kustom.</p>'
+        : '';
+      confirmDialog(
+        'Konfirmasi Hapus Supplier',
+        '<p style="margin:0 0 8px">Hapus supplier tambahan berikut dari Master Supplier?</p>' +
+        '<div class="inline-alert warn" style="margin:0"><strong>' + esc(targetSup) + '</strong></div>' +
+        usageNote,
+        function () {
+          var latest = curData();
+          var res = removeSupplierFromWarehouse(latest, targetSup);
+          if (res.ok === false) {
+            showToast(res.error, 'warn');
+            renderApp();
+            return;
+          }
+          try {
+            writeWarehouseData(appState.W.cur, latest);
+            showToast('Supplier "' + res.supplier + '" berhasil dihapus', 'ok');
+          } catch (err: any) {
+            showToast('Gagal menghapus supplier: ' + ((err && err.message) || 'Terjadi kesalahan'), 'err');
+          }
+          renderApp();
+        },
+        true
+      );
+    });
+  }
 }
 
 // === HALAMAN 13: PENGATURAN & MASTER (KHUSUS SUPER ADMIN) ===

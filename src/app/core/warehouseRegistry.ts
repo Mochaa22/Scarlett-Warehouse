@@ -3,6 +3,7 @@ import { syncAppAuthStatus } from '../ui/authGate.ts';
 import { showToast } from '../ui/feedback.ts';
 import { waitForCloudBridge } from '../ui/rbac.ts';
 import { defaultCutoffISO, normBarcode, normLoc, normSku } from '../utils/format.ts';
+import { migrateLegacySuratJalanList } from './suratJalan.ts';
 
 export function loadRegistry() {
   var reg = safeGet(REG_KEY, null);
@@ -51,6 +52,7 @@ export function defaultWhData() {
   return {
     master: [],
     lokasi: [],
+    suppliers: [],
     opening: [],
     allstock: [],
     masuk: [],
@@ -73,6 +75,7 @@ export function readWarehouseData(wid) {
   var def = defaultWhData();
   var master = safeGet(p + 'master', null);
   var lokasi = safeGet(p + 'lokasi', null);
+  var suppliers = safeGet(p + 'suppliers', null);
   var opening = safeGet(p + 'opening', null);
   var allstock = safeGet(p + 'allstock', null);
   var masuk = safeGet(p + 'masuk', null);
@@ -91,6 +94,7 @@ export function readWarehouseData(wid) {
   return {
     master: Array.isArray(master) ? master : def.master,
     lokasi: Array.isArray(lokasi) ? lokasi : def.lokasi,
+    suppliers: Array.isArray(suppliers) ? suppliers.map(function (s) { return String(s || '').trim(); }).filter(Boolean) : def.suppliers,
     opening: Array.isArray(opening) ? opening : def.opening,
     allstock: Array.isArray(allstock) ? allstock : def.allstock,
     masuk: Array.isArray(masuk) ? masuk : def.masuk,
@@ -99,7 +103,7 @@ export function readWarehouseData(wid) {
     defect: Array.isArray(defect) ? defect : def.defect,
     batches: Array.isArray(batches) ? batches : def.batches,
     cycleCounts: Array.isArray(cycleCounts) ? cycleCounts : def.cycleCounts,
-    inboundRegister: Array.isArray(inboundRegister) ? inboundRegister : def.inboundRegister,
+    inboundRegister: Array.isArray(inboundRegister) ? migrateLegacySuratJalanList(inboundRegister) : def.inboundRegister,
     cutoff: typeof cutoff === 'string' && cutoff ? cutoff : def.cutoff,
     min: Number.isFinite(Number(min)) && min !== null ? Number(min) : def.min,
     mode: mode === 'all' ? 'all' : 'mut',
@@ -168,7 +172,7 @@ export function isSharedSnapshotEmpty(snap) {
   var firstId = snap.warehousesMeta[0] && snap.warehousesMeta[0].id;
   var wd = (firstId && snap.warehouses && snap.warehouses[firstId]) || null;
   if (!wd) return true;
-  var arrayKeys = ['master', 'lokasi', 'opening', 'allstock', 'masuk', 'keluar', 'pindah', 'defect', 'batches', 'cycleCounts', 'inboundRegister'];
+  var arrayKeys = ['master', 'lokasi', 'suppliers', 'opening', 'allstock', 'masuk', 'keluar', 'pindah', 'defect', 'batches', 'cycleCounts', 'inboundRegister'];
   return arrayKeys.every(function (k) {
     return !Array.isArray(wd[k]) || wd[k].length === 0;
   });
@@ -311,6 +315,10 @@ export function mergeWarehouseData3Way(baseWh, localWh, remoteWh) {
 
   out.lokasi = mergeArrayByKey3Way(b.lokasi, l.lokasi, r.lokasi, function (loc) {
     return normLoc(loc);
+  });
+
+  out.suppliers = mergeArrayByKey3Way(b.suppliers, l.suppliers, r.suppliers, function (sup) {
+    return String(sup || '').trim().toUpperCase();
   });
 
   ['opening', 'allstock'].forEach(function (field) {

@@ -3,184 +3,722 @@ import { readWarehouseData, saveRegistry } from '../core/warehouseRegistry.ts';
 import { openCameraScanner } from '../services/scannerService.ts';
 import { exportAllDatabaseExcel } from '../services/xlsxService.ts';
 import { appState, renderApp } from '../state/store.ts';
-import { iconSvg, openCopyTSV, openSkuDetailModal, pageHeaderHtml } from '../ui/feedback.ts';
+import { iconSvg, openCopyTSV, openSkuDetailModal, openSkuLocationBreakdownModal, pageHeaderHtml } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
-import { addDaysISO, esc, fmtNum, normBarcode, normLoc, normSku, todayISO } from '../utils/format.ts';
+import { addDaysISO, buildMasterLookups, esc, fmtNum, inferProductCategory, normBarcode, normLoc, normSku, todayISO } from '../utils/format.ts';
 import { byId, targetEl } from '../utils/dom.ts';
+
+var INVALID_SKU_TOKENS = new Set(['NULL', 'UNDEFINED', 'NAN', 'N/A', 'NA', 'NONE', 'KOSONG', 'TIDAK ADA', 'INVALID', '-', '--']);
+
+export function isValidSkuCode(rawSku: any): boolean {
+  var s = normSku(rawSku);
+  if (!s) return false;
+  if (/^[-_.\/\\]+$/.test(s)) return false;
+  if (INVALID_SKU_TOKENS.has(s.toUpperCase())) return false;
+  return true;
+}
+
+export function getStokStatusMeta(qty: number, minThresh: number) {
+  var q = Number(qty || 0);
+  if (q < 0) return { key: 'minus', label: 'Minus', badgeCls: 'badge-err' };
+  if (q === 0) return { key: 'kosong', label: 'Kosong', badgeCls: 'badge-neutral' };
+  if (q <= Number(minThresh || 0)) return { key: 'menipis', label: 'Menipis', badgeCls: 'badge-warn' };
+  return { key: 'ada', label: 'Aman', badgeCls: 'badge-ok' };
+}
+
+export interface StokFilterOptions {
+  stokFilter?: string;
+  categoryFilter?: string;
+  query?: string;
+}
+
+export function filterStokRowsGlobal(rows: any[], d: any, an: any, opts?: StokFilterOptions): any[] {
+  var stokFilter = (opts && opts.stokFilter) || 'all';
+  var categoryFilter = (opts && opts.categoryFilter) || '';
+  var rawQuery = String((opts && opts.query) || '').trim().toUpperCase();
+  var minThresh = Number((d && d.min) || 0);
+  var expMap = (an && an.skuExpMap) || Object.create(null);
+
+  return (rows || []).slice().sort(function (a, b) {
+    var c = String(a.lok || '').localeCompare(String(b.lok || ''));
+    return c !== 0 ? c : String(a.nama || a.sku || '').localeCompare(String(b.nama || b.sku || ''));
+  }).filter(function (r) {
+    var qty = Number(r.qty || 0);
+    if (stokFilter === 'ada' && !(qty > 0)) return false;
+    if (stokFilter === 'menipis' && !(qty > 0 && qty <= minThresh)) return false;
+    if (stokFilter === 'kosong' && qty !== 0) return false;
+    if (stokFilter === 'minus' && !(qty < 0)) return false;
+    if (categoryFilter && (r.kategori || 'Lainnya') !== categoryFilter) return false;
+    if (!rawQuery) return true;
+
+    var statusMeta = getStokStatusMeta(qty, minThresh);
+    var eb = expMap[normSku(r.sku)];
+    var expText = eb ? ((eb.exp || '') + ' ' + ((eb.expInfo && eb.expInfo.label) || '')) : 'TANPA EXPIRE -';
+    var fields = [
+      String(r.lok || ''),
+      String(r.barcode || ''),
+      String(r.sku || ''),
+      String(r.nama || ''),
+      String(r.kategori || 'Lainnya'),
+      expText,
+      String(qty),
+      fmtNum(qty),
+      statusMeta.label
+    ];
+
+    return fields.some(function (f) {
+      return f.toUpperCase().indexOf(rawQuery) >= 0;
+    });
+  });
+}
+
+export interface AllStockSkuRow {
+  groupKey: string;
+  sku: string;
+  barcodes: string[];
+  barcodeDisplay: string;
+  nama: string;
+  kategori: string;
+  totalQty: number;
+  locationCount: number;
+  statusKey: string;
+  statusLabel: string;
+  statusCls: string;
+  isInvalidSku: boolean;
+  locations: Array<{ lok: string; sku: string; nama: string; qty: number }>;
+}
+
+export function buildAllStockPerSkuRows(d: any, an: any): AllStockSkuRow[] {
+  var lookups = buildMasterLookups((d && d.master) || []);
+  var minThresh = Number((d && d.min) || 0);
+  var groupMap: Record<string, {
+    groupKey: string;
+    sku: string;
+    barcodeSet: Set<string>;
+    nama: string;
+    kategori: string;
+    totalQty: number;
+    isInvalidSku: boolean;
+    locMap: Record<string, { lok: string; sku: string; nama: string; qty: number }>;
+  }> = Object.create(null);
+
+  var sourceRows = (an && Array.isArray(an.rows)) ? an.rows : [];
+  sourceRows.forEach(function (r: any, idx: number) {
+    var ns = normSku(r && r.sku);
+    var nb = normBarcode(r && r.barcode);
+    var lok = normLoc(r && r.lok);
+    var qty = Number((r && r.qty) || 0);
+    var valid = isValidSkuCode(ns);
+    var gKey = valid ? ('SKU:' + ns) : ('INVALID:' + String((r && r.key) || idx));
+
+    var masterHit = (valid && lookups.bySku[ns]) || (nb && lookups.byBc[nb]) || null;
+    var resolvedNama = String((r && r.nama) || (masterHit && masterHit.nama) || '').trim();
+    var resolvedKat = (r && r.kategori) || inferProductCategory(resolvedNama, masterHit && masterHit.kategori);
+
+    if (!groupMap[gKey]) {
+      groupMap[gKey] = {
+        groupKey: gKey,
+        sku: valid ? ns : (ns || '(SKU Kosong)'),
+        barcodeSet: new Set<string>(),
+        nama: resolvedNama,
+        kategori: resolvedKat,
+        totalQty: 0,
+        isInvalidSku: !valid,
+        locMap: Object.create(null)
+      };
+    }
+
+    var grp = groupMap[gKey];
+    if (nb) grp.barcodeSet.add(nb);
+    if (masterHit && normBarcode(masterHit.barcode) && !grp.barcodeSet.size) {
+      grp.barcodeSet.add(normBarcode(masterHit.barcode));
+    }
+    if (!grp.nama && resolvedNama) grp.nama = resolvedNama;
+    if ((!grp.kategori || grp.kategori === 'Lainnya') && resolvedKat && resolvedKat !== 'Lainnya') {
+      grp.kategori = resolvedKat;
+    }
+
+    grp.totalQty += qty;
+
+    if (lok) {
+      if (!grp.locMap[lok]) {
+        grp.locMap[lok] = {
+          lok: lok,
+          sku: grp.sku,
+          nama: grp.nama || resolvedNama || '-',
+          qty: 0
+        };
+      }
+      grp.locMap[lok].qty += qty;
+      if ((!grp.locMap[lok].nama || grp.locMap[lok].nama === '-') && resolvedNama) {
+        grp.locMap[lok].nama = resolvedNama;
+      }
+    }
+  });
+
+  return Object.keys(groupMap).map(function (k) {
+    var grp = groupMap[k];
+    var barcodes = Array.from(grp.barcodeSet).sort();
+    var barcodeDisplay = barcodes.length === 0
+      ? '-'
+      : (barcodes.length === 1 ? barcodes[0] : (barcodes[0] + ' (+' + (barcodes.length - 1) + ')'));
+
+    var allLocEntries = Object.keys(grp.locMap).map(function (lk) {
+      var entry = grp.locMap[lk];
+      return {
+        lok: entry.lok,
+        sku: entry.sku,
+        nama: entry.nama || grp.nama || '-',
+        qty: entry.qty
+      };
+    });
+
+    var nonZeroLocs = allLocEntries.filter(function (locRow) { return locRow.qty !== 0; });
+    var visibleLocs = (nonZeroLocs.length > 0 ? nonZeroLocs : allLocEntries).sort(function (a, b) {
+      if (b.qty !== a.qty) return b.qty - a.qty;
+      return a.lok.localeCompare(b.lok);
+    });
+
+    var positiveLocCount = allLocEntries.filter(function (locRow) { return locRow.qty > 0; }).length;
+    var nonZeroLocCount = nonZeroLocs.length;
+    var locationCount = positiveLocCount > 0 ? positiveLocCount : (grp.totalQty < 0 ? nonZeroLocCount : 0);
+
+    var statusMeta = getStokStatusMeta(grp.totalQty, minThresh);
+
+    return {
+      groupKey: grp.groupKey,
+      sku: grp.sku,
+      barcodes: barcodes,
+      barcodeDisplay: barcodeDisplay,
+      nama: grp.nama || '-',
+      kategori: grp.kategori || 'Lainnya',
+      totalQty: grp.totalQty,
+      locationCount: locationCount,
+      statusKey: statusMeta.key,
+      statusLabel: statusMeta.label,
+      statusCls: statusMeta.badgeCls,
+      isInvalidSku: grp.isInvalidSku,
+      locations: visibleLocs
+    };
+  });
+}
+
+export function filterAndSortAllStockSkuRows(
+  skuRows: AllStockSkuRow[],
+  d: any,
+  opts?: { query?: string; statusFilter?: string; sortBy?: string }
+): AllStockSkuRow[] {
+  var rawQuery = String((opts && opts.query) || '').trim().toUpperCase();
+  var statusFilter = (opts && opts.statusFilter) || 'all';
+  var sortBy = (opts && opts.sortBy) || 'qty_desc';
+  var minThresh = Number((d && d.min) || 0);
+
+  return (skuRows || []).filter(function (row) {
+    if (statusFilter === 'ada' && !(row.totalQty > 0)) return false;
+    if (statusFilter === 'menipis' && !(row.totalQty > 0 && row.totalQty <= minThresh)) return false;
+    if (statusFilter === 'kosong' && row.totalQty !== 0) return false;
+    if (statusFilter === 'minus' && !(row.totalQty < 0)) return false;
+    if (!rawQuery) return true;
+
+    var fields = [row.sku, row.nama].concat(row.barcodes || []);
+    return fields.some(function (f) {
+      return String(f || '').toUpperCase().indexOf(rawQuery) >= 0;
+    });
+  }).slice().sort(function (a, b) {
+    if (sortBy === 'qty_asc') {
+      if (a.totalQty !== b.totalQty) return a.totalQty - b.totalQty;
+      return a.sku.localeCompare(b.sku);
+    }
+    if (sortBy === 'nama_asc') {
+      var nc = a.nama.localeCompare(b.nama);
+      return nc !== 0 ? nc : a.sku.localeCompare(b.sku);
+    }
+    if (sortBy === 'sku_asc') {
+      return a.sku.localeCompare(b.sku);
+    }
+    // default qty_desc
+    if (b.totalQty !== a.totalQty) return b.totalQty - a.totalQty;
+    return a.sku.localeCompare(b.sku);
+  });
+}
+
+function buildPaginationSlice<T>(items: T[], page: number, pageSize: number) {
+  var safeSize = Math.max(10, Number(pageSize || 50));
+  var totalItems = items.length;
+  var totalPages = Math.max(1, Math.ceil(totalItems / safeSize));
+  var currentPage = Math.min(Math.max(1, Number(page || 1)), totalPages);
+  var startIdx = (currentPage - 1) * safeSize;
+  var endIdx = Math.min(startIdx + safeSize, totalItems);
+  return {
+    pageItems: items.slice(startIdx, endIdx),
+    currentPage: currentPage,
+    totalPages: totalPages,
+    totalItems: totalItems,
+    pageSize: safeSize,
+    startNum: totalItems === 0 ? 0 : startIdx + 1,
+    endNum: endIdx
+  };
+}
+
+function buildPaginationBarHtml(
+  prefix: string,
+  meta: { currentPage: number; totalPages: number; totalItems: number; pageSize: number; startNum: number; endNum: number }
+) {
+  var pageNums: Array<number | '...'> = [];
+  if (meta.totalPages <= 7) {
+    for (var i = 1; i <= meta.totalPages; i++) pageNums.push(i);
+  } else {
+    pageNums.push(1);
+    if (meta.currentPage > 3) pageNums.push('...');
+    var startP = Math.max(2, meta.currentPage - 1);
+    var endP = Math.min(meta.totalPages - 1, meta.currentPage + 1);
+    for (var p = startP; p <= endP; p++) pageNums.push(p);
+    if (meta.currentPage < meta.totalPages - 2) pageNums.push('...');
+    pageNums.push(meta.totalPages);
+  }
+
+  return '<div class="pagination-bar" id="' + prefix + '-pagination-bar">' +
+    '<div class="pagination-info muted">Menampilkan <strong class="num">' + fmtNum(meta.startNum) + '–' + fmtNum(meta.endNum) + '</strong> dari <strong class="num">' + fmtNum(meta.totalItems) + '</strong> data</div>' +
+    '<div class="pagination-controls">' +
+    '<label class="pagination-size-wrap muted" for="' + prefix + '-page-size">Baris: ' +
+    '<select id="' + prefix + '-page-size" class="input pagination-size-select">' +
+    [25, 50, 100, 200].map(function (sz) {
+      return '<option value="' + sz + '"' + (meta.pageSize === sz ? ' selected' : '') + '>' + sz + '</option>';
+    }).join('') +
+    '</select></label>' +
+    '<div class="pagination-btns">' +
+    '<button type="button" class="btn btn-sm" data-' + prefix + '-page="' + (meta.currentPage - 1) + '"' + (meta.currentPage <= 1 ? ' disabled' : '') + '>‹ Prev</button>' +
+    pageNums.map(function (pn) {
+      if (pn === '...') return '<span class="pagination-ellipsis">…</span>';
+      return '<button type="button" class="btn btn-sm' + (pn === meta.currentPage ? ' btn-primary' : '') + '" data-' + prefix + '-page="' + pn + '">' + pn + '</button>';
+    }).join('') +
+    '<button type="button" class="btn btn-sm" data-' + prefix + '-page="' + (meta.currentPage + 1) + '"' + (meta.currentPage >= meta.totalPages ? ' disabled' : '') + '>Next ›</button>' +
+    '</div></div></div>';
+}
 
 // === HALAMAN 7: STOK ===
 export function renderStok(root, d, an) {
   var canViewStockHistory = getEffectiveRole() !== 'stockkeeper';
-  var q = appState.searchState.stok.trim().toUpperCase();
+  var activeViewTab = appState.stokViewTab === 'sku' ? 'sku' : 'lokasi';
+
   var catSet = new Set<string>();
-  an.rows.forEach(function (r) {
+  (an && an.rows ? an.rows : []).forEach(function (r) {
     if (r.kategori) catSet.add(r.kategori);
   });
   var allCats = Array.from(catSet).sort(function (a, b) { return a.localeCompare(b); });
   if (appState.stokCategoryFilter && allCats.indexOf(appState.stokCategoryFilter) < 0) appState.stokCategoryFilter = '';
 
-  function getFilteredStokRows() {
-    var curQ = appState.searchState.stok.trim().toUpperCase();
-    return an.rows.slice().sort(function (a, b) {
-      var c = a.lok.localeCompare(b.lok);
-      return c !== 0 ? c : String(a.nama || a.sku).localeCompare(String(b.nama || b.sku));
-    }).filter(function (r) {
-      if (appState.stokFilter === 'ada' && !(r.qty > 0)) return false;
-      if (appState.stokFilter === 'menipis' && !(r.qty > 0 && r.qty <= d.min)) return false;
-      if (appState.stokFilter === 'kosong' && Number(r.qty || 0) !== 0) return false;
-      if (appState.stokFilter === 'minus' && !(r.qty < 0)) return false;
-      if (appState.stokCategoryFilter && (r.kategori || 'Lainnya') !== appState.stokCategoryFilter) return false;
-      if (!curQ) return true;
-      return String(r.nama || '').toUpperCase().indexOf(curQ) >= 0;
-    });
-  }
-
-  function buildStokTbodyHtml(list: any[]) {
-    if (list.length === 0) {
-      return '<tr><td colspan="' + (canViewStockHistory ? '8' : '7') + '" class="muted" style="text-align:center;padding:24px">Tidak ada barang dengan nama atau filter tersebut.</td></tr>';
-    }
-    return list.map(function (r) {
-      var badge = r.qty < 0
-        ? '<span class="badge badge-err">Minus</span>'
-        : (r.qty === 0
-          ? '<span class="badge badge-neutral">Kosong</span>'
-          : (r.qty <= d.min ? '<span class="badge badge-warn">Menipis</span>' : '<span class="badge badge-ok">Aman</span>'));
-      var eb = an.skuExpMap[normSku(r.sku)];
-      var expCell = '<span class="muted">-</span>';
-      if (eb) {
-        expCell = '<span class="badge ' + eb.expInfo.badgeCls + '">' + esc(eb.exp) + ' · ' + esc(eb.expInfo.label) + '</span>';
-      }
-      return '<tr>' +
-        '<td>' + esc(r.lok) + '</td>' +
-        '<td class="mono">' + esc(r.barcode || '-') + '</td>' +
-        '<td class="mono">' + esc(r.sku) + '</td>' +
-        '<td><div><strong>' + esc(r.nama || '-') + '</strong></div><div class="muted" style="font-size:11.5px">' + esc(r.kategori || 'Lainnya') + '</div></td>' +
-        '<td>' + expCell + '</td>' +
-        '<td class="right num"><strong>' + fmtNum(r.qty) + '</strong></td>' +
-        '<td>' + badge + '</td>' +
-        (canViewStockHistory ? '<td class="right"><button type="button" class="btn btn-sm" data-stok-detail-sku="' + esc(r.sku) + '" data-stok-detail-bc="' + esc(r.barcode || '') + '">Riwayat</button></td>' : '') +
-        '</tr>';
-    }).join('');
-  }
-
-  var rows = getFilteredStokRows();
-  var totalShownQty = rows.reduce(function (s, r) { return s + r.qty; }, 0);
+  var viewSwitcherHtml = '<div class="seg-group" role="tablist" aria-label="Tampilan Stock Aktif">' +
+    '<button type="button" class="seg-btn' + (activeViewTab === 'lokasi' ? ' active' : '') + '" data-stok-view="lokasi">Stok Per Lokasi</button>' +
+    '<button type="button" class="seg-btn' + (activeViewTab === 'sku' ? ' active' : '') + '" data-stok-view="sku">ALL STOCK PER SKU</button>' +
+    '</div>';
 
   var html = pageHeaderHtml(
     canViewStockHistory ? 'Stok Gudang' : 'Stok Aktif',
-    'Posisi stok terkini per lokasi dan SKU (' + (d.mode === 'all' ? 'Snapshot ALL STOCK + baru' : 'Mutasi sejak ' + d.cutoff) + ').'
+    activeViewTab === 'sku'
+      ? 'Akumulasi total stok per SKU dari seluruh lokasi penyimpanan gudang aktif.'
+      : 'Posisi stok terkini per lokasi dan SKU (' + (d.mode === 'all' ? 'Snapshot ALL STOCK + baru' : 'Mutasi sejak ' + d.cutoff) + ').',
+    viewSwitcherHtml
   );
 
-  html += '<div class="card">' +
-    '<div class="field" style="margin-bottom:12px">' +
-    '<label for="search-stok">Cari Nama Barang (Real-Time)</label>' +
-    '<div class="scan-row">' +
-    '<div class="search-wrap" style="max-width:none;flex:1">' +
-    '<input id="search-stok" type="search" class="input" placeholder="Ketik nama barang untuk cek ketersediaan stok…" value="' + esc(appState.searchState.stok) + '" autocomplete="off" />' +
-    '<span class="search-kbd">/</span>' +
-    '</div>' +
-    (appState.searchState.stok ? '<button type="button" class="btn btn-sm" id="stok-search-clear">Reset</button>' : '<button type="button" class="btn btn-sm" id="stok-search-clear" style="display:none">Reset</button>') +
-    '<button type="button" class="btn" id="stok-cam-btn">Kamera</button>' +
-    '</div>' +
-    '</div>' +
-    '<div class="toolbar">' +
-    '<select id="stok-cat-filter" class="input filter-select" aria-label="Filter kategori produk">' +
-    '<option value="">Semua Kategori</option>' +
-    allCats.map(function (c) {
-      return '<option value="' + esc(c) + '"' + (appState.stokCategoryFilter === c ? ' selected' : '') + '>' + esc(c) + '</option>';
-    }).join('') +
-    '</select>' +
-    '<div class="seg-group" role="tablist">' +
-    '<button type="button" class="seg-btn' + (appState.stokFilter === 'all' ? ' active' : '') + '" data-sf="all">Semua</button>' +
-    '<button type="button" class="seg-btn' + (appState.stokFilter === 'ada' ? ' active' : '') + '" data-sf="ada">Ada Stok</button>' +
-    '<button type="button" class="seg-btn' + (appState.stokFilter === 'menipis' ? ' active' : '') + '" data-sf="menipis">Menipis (≤' + fmtNum(d.min) + ')</button>' +
-    '<button type="button" class="seg-btn' + (appState.stokFilter === 'kosong' ? ' active' : '') + '" data-sf="kosong">Kosong</button>' +
-    '<button type="button" class="seg-btn' + (appState.stokFilter === 'minus' ? ' active' : '') + '" data-sf="minus">Minus</button>' +
-    '</div>' +
-    (canViewStockHistory ? '<button type="button" class="btn" id="copy-stok-btn">Salin ke Sheets</button>' : '') +
-    '<button type="button" class="btn" id="stok-export-xlsx-btn">' + iconSvg('download') + '<span>Download Excel (.xlsx)</span></button>' +
-    '</div>' +
-    '<div id="stok-summary-bar" class="muted" style="font-size:12.5px;margin-bottom:10px">Menampilkan <strong class="num">' + fmtNum(rows.length) + '</strong> baris stok · Total Qty: <strong class="num">' + fmtNum(totalShownQty) + ' PCS</strong>' +
-    (appState.stokCategoryFilter ? ' · Kategori: <strong>' + esc(appState.stokCategoryFilter) + '</strong>' : '') +
-    (appState.searchState.stok.trim() ? ' · Kata kunci nama: <strong>' + esc(appState.searchState.stok.trim()) + '</strong>' : '') +
-    '</div>' +
-    '<div class="table-wrap"><table><thead><tr><th>Lokasi</th><th>Barcode</th><th>SKU</th><th>Nama Barang</th><th>Info Expire</th><th class="right">Stok</th><th>Status</th>' + (canViewStockHistory ? '<th class="right">Detail</th>' : '') + '</tr></thead><tbody id="stok-table-body">' +
-    buildStokTbodyHtml(rows) +
-    '</tbody></table></div></div>';
-
-  root.innerHTML = html;
-
-  function updateStokTableInPlace() {
-    rows = getFilteredStokRows();
-    totalShownQty = rows.reduce(function (s, r) { return s + r.qty; }, 0);
-    var tbody = byId('stok-table-body');
-    if (tbody) tbody.innerHTML = buildStokTbodyHtml(rows);
-    var summary = byId('stok-summary-bar');
-    if (summary) {
-      summary.innerHTML = 'Menampilkan <strong class="num">' + fmtNum(rows.length) + '</strong> baris stok · Total Qty: <strong class="num">' + fmtNum(totalShownQty) + ' PCS</strong>' +
-        (appState.stokCategoryFilter ? ' · Kategori: <strong>' + esc(appState.stokCategoryFilter) + '</strong>' : '') +
-        (appState.searchState.stok.trim() ? ' · Kata kunci nama: <strong>' + esc(appState.searchState.stok.trim()) + '</strong>' : '');
-    }
-    var clearBtn = byId('stok-search-clear');
-    if (clearBtn) clearBtn.style.display = appState.searchState.stok ? '' : 'none';
+  if (appState.sharedSyncState.inFlight && !appState.sharedSyncState.initialCloudLoaded) {
+    html += '<div class="inline-alert info" style="margin-bottom:14px">Sedang memuat &amp; menyinkronkan data stok terbaru dari server…</div>';
+  }
+  if (appState.sharedSyncState.lastError) {
+    html += '<div class="inline-alert warn" style="margin-bottom:14px">Info Sinkronisasi: ' + esc(appState.sharedSyncState.lastError) + '</div>';
   }
 
-  var stokTableBody = byId('stok-table-body');
-  if (stokTableBody) {
-    stokTableBody.addEventListener('click', function (e) {
-      var btn = (e.target as Element | null)?.closest('[data-stok-detail-sku]');
-      if (!btn) return;
-      openSkuDetailModal(btn.getAttribute('data-stok-detail-sku'), btn.getAttribute('data-stok-detail-bc'));
-    });
-  }
+  try {
+    if (activeViewTab === 'sku') {
+      var allSkuRows = buildAllStockPerSkuRows(d, an);
 
-  byId('search-stok').addEventListener('input', function (e) {
-    appState.searchState.stok = targetEl(e).value;
-    updateStokTableInPlace();
-  });
+      var getFilteredSkuList = function () {
+        return filterAndSortAllStockSkuRows(allSkuRows, d, {
+          query: appState.searchState.stokSku,
+          statusFilter: appState.stokSkuFilter,
+          sortBy: appState.stokSkuSort
+        });
+      };
 
-  byId('stok-search-clear')?.addEventListener('click', function () {
-    appState.searchState.stok = '';
-    var s = byId('search-stok');
-    if (s) {
-      s.value = '';
-      s.focus();
+      var buildSkuTbodyHtml = function (pageRows: AllStockSkuRow[], startOffset: number) {
+        if (pageRows.length === 0) {
+          return '<tr><td colspan="8" class="muted" style="text-align:center;padding:28px">' +
+            (allSkuRows.length === 0 ? 'Belum ada data stok aktif di gudang ini.' : 'Tidak ada SKU yang cocok dengan pencarian atau filter.') +
+            '</td></tr>';
+        }
+        return pageRows.map(function (r, idx) {
+          var statusCell = '<span class="badge ' + r.statusCls + '">' + esc(r.statusLabel) + '</span>' +
+            (r.isInvalidSku ? ' <span class="badge badge-err">SKU Invalid</span>' : '');
+          return '<tr>' +
+            '<td class="num muted">' + fmtNum(startOffset + idx + 1) + '</td>' +
+            '<td class="mono"><strong>' + esc(r.sku) + '</strong></td>' +
+            '<td class="mono">' + esc(r.barcodeDisplay) + '</td>' +
+            '<td><div><strong>' + esc(r.nama) + '</strong></div><div class="muted" style="font-size:11.5px">' + esc(r.kategori) + '</div></td>' +
+            '<td class="right num"><strong>' + fmtNum(r.totalQty) + '</strong></td>' +
+            '<td class="right num"><span class="badge badge-neutral">' + fmtNum(r.locationCount) + ' Lokasi</span></td>' +
+            '<td>' + statusCell + '</td>' +
+            '<td class="right"><button type="button" class="btn btn-sm" data-sku-breakdown-key="' + esc(r.groupKey) + '">Detail</button></td>' +
+            '</tr>';
+        }).join('');
+      };
+
+      var filteredSku = getFilteredSkuList();
+      var skuTotalQty = filteredSku.reduce(function (s, r) { return s + r.totalQty; }, 0);
+      var skuPaged = buildPaginationSlice(filteredSku, appState.stokSkuPage, appState.stokPageSize);
+      appState.stokSkuPage = skuPaged.currentPage;
+
+      html += '<div class="card">' +
+        '<div class="field" style="margin-bottom:12px">' +
+        '<label for="search-stok-sku">Cari SKU, Barcode, atau Nama Barang (ALL STOCK PER SKU)</label>' +
+        '<div class="scan-row">' +
+        '<div class="search-wrap" style="max-width:none;flex:1">' +
+        '<input id="search-stok-sku" type="search" class="input" placeholder="Ketik SKU, barcode, atau nama barang…" value="' + esc(appState.searchState.stokSku) + '" autocomplete="off" />' +
+        '<span class="search-kbd">/</span>' +
+        '</div>' +
+        '<button type="button" class="btn btn-sm" id="stok-sku-search-clear"' + (appState.searchState.stokSku ? '' : ' style="display:none"') + '>Hapus Cari</button>' +
+        '<button type="button" class="btn" id="stok-sku-cam-btn">Kamera</button>' +
+        '</div></div>' +
+        '<div class="toolbar">' +
+        '<select id="stok-sku-sort" class="input filter-select" aria-label="Urutkan total stok SKU">' +
+        '<option value="qty_desc"' + (appState.stokSkuSort === 'qty_desc' ? ' selected' : '') + '>Total Stok Tertinggi</option>' +
+        '<option value="qty_asc"' + (appState.stokSkuSort === 'qty_asc' ? ' selected' : '') + '>Total Stok Terendah</option>' +
+        '<option value="nama_asc"' + (appState.stokSkuSort === 'nama_asc' ? ' selected' : '') + '>Nama Barang (A–Z)</option>' +
+        '<option value="sku_asc"' + (appState.stokSkuSort === 'sku_asc' ? ' selected' : '') + '>SKU (A–Z)</option>' +
+        '</select>' +
+        '<div class="seg-group" role="tablist">' +
+        '<button type="button" class="seg-btn' + (appState.stokSkuFilter === 'all' ? ' active' : '') + '" data-sskf="all">Semua</button>' +
+        '<button type="button" class="seg-btn' + (appState.stokSkuFilter === 'ada' ? ' active' : '') + '" data-sskf="ada">Ada Stok</button>' +
+        '<button type="button" class="seg-btn' + (appState.stokSkuFilter === 'menipis' ? ' active' : '') + '" data-sskf="menipis">Menipis (≤' + fmtNum(d.min) + ')</button>' +
+        '<button type="button" class="seg-btn' + (appState.stokSkuFilter === 'kosong' ? ' active' : '') + '" data-sskf="kosong">Kosong</button>' +
+        '<button type="button" class="seg-btn' + (appState.stokSkuFilter === 'minus' ? ' active' : '') + '" data-sskf="minus">Minus</button>' +
+        '</div>' +
+        (canViewStockHistory ? '<button type="button" class="btn" id="copy-stok-sku-btn">Salin ke Sheets</button>' : '') +
+        '<button type="button" class="btn" id="stok-export-xlsx-btn">' + iconSvg('download') + '<span>Download Excel (.xlsx)</span></button>' +
+        '</div>' +
+        '<div id="stok-sku-summary-bar" class="muted" style="font-size:12.5px;margin-bottom:10px">' +
+        'Total SKU Unik: <strong class="num">' + fmtNum(filteredSku.length) + '</strong> · Akumulasi Total Stok: <strong class="num">' + fmtNum(skuTotalQty) + ' PCS</strong>' +
+        (appState.searchState.stokSku.trim() ? ' · Kata kunci: <strong>' + esc(appState.searchState.stokSku.trim()) + '</strong>' : '') +
+        '</div>' +
+        '<div class="table-wrap"><table><thead><tr>' +
+        '<th style="width:52px">No</th><th>SKU</th><th>Barcode</th><th>Nama Barang</th><th class="right">Total Stok</th><th class="right">Jumlah Lokasi</th><th>Status</th><th class="right">Detail</th>' +
+        '</tr></thead><tbody id="stok-sku-table-body">' +
+        buildSkuTbodyHtml(skuPaged.pageItems, skuPaged.startNum > 0 ? skuPaged.startNum - 1 : 0) +
+        '</tbody></table></div>' +
+        buildPaginationBarHtml('stok-sku', skuPaged) +
+        '</div>';
+
+      root.innerHTML = html;
+
+      var skuMapByKey: Record<string, AllStockSkuRow> = Object.create(null);
+      allSkuRows.forEach(function (item) { skuMapByKey[item.groupKey] = item; });
+
+      var bindSkuPaginationEvents = function () {
+        byId('stok-sku-page-size')?.addEventListener('change', function (e) {
+          appState.stokPageSize = Number(targetEl(e).value || 50);
+          appState.stokSkuPage = 1;
+          updateSkuTableInPlace();
+        });
+        root.querySelectorAll('[data-stok-sku-page]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var nextP = Number(btn.getAttribute('data-stok-sku-page') || 1);
+            if (isNaN(nextP) || nextP < 1) return;
+            appState.stokSkuPage = nextP;
+            updateSkuTableInPlace();
+          });
+        });
+      };
+
+      var updateSkuTableInPlace = function () {
+        var latestFiltered = getFilteredSkuList();
+        var latestTotal = latestFiltered.reduce(function (s, r) { return s + r.totalQty; }, 0);
+        var paged = buildPaginationSlice(latestFiltered, appState.stokSkuPage, appState.stokPageSize);
+        appState.stokSkuPage = paged.currentPage;
+
+        var tbody = byId('stok-sku-table-body');
+        if (tbody) tbody.innerHTML = buildSkuTbodyHtml(paged.pageItems, paged.startNum > 0 ? paged.startNum - 1 : 0);
+
+        var summary = byId('stok-sku-summary-bar');
+        if (summary) {
+          summary.innerHTML = 'Total SKU Unik: <strong class="num">' + fmtNum(latestFiltered.length) + '</strong> · Akumulasi Total Stok: <strong class="num">' + fmtNum(latestTotal) + ' PCS</strong>' +
+            (appState.searchState.stokSku.trim() ? ' · Kata kunci: <strong>' + esc(appState.searchState.stokSku.trim()) + '</strong>' : '');
+        }
+
+        var oldPag = byId('stok-sku-pagination-bar');
+        if (oldPag) {
+          oldPag.outerHTML = buildPaginationBarHtml('stok-sku', paged);
+          bindSkuPaginationEvents();
+        }
+
+        var clr = byId('stok-sku-search-clear');
+        if (clr) clr.style.display = appState.searchState.stokSku ? '' : 'none';
+      };
+
+      root.querySelectorAll('[data-stok-view]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          appState.stokViewTab = btn.getAttribute('data-stok-view') === 'sku' ? 'sku' : 'lokasi';
+          renderApp();
+        });
+      });
+
+      byId('stok-sku-table-body')?.addEventListener('click', function (e) {
+        var btn = (e.target as Element | null)?.closest('[data-sku-breakdown-key]');
+        if (!btn) return;
+        var gKey = btn.getAttribute('data-sku-breakdown-key') || '';
+        var item = skuMapByKey[gKey];
+        if (!item) return;
+        openSkuLocationBreakdownModal(item, canViewStockHistory);
+      });
+
+      byId('search-stok-sku')?.addEventListener('input', function (e) {
+        appState.searchState.stokSku = targetEl(e).value;
+        appState.stokSkuPage = 1;
+        updateSkuTableInPlace();
+      });
+
+      byId('stok-sku-search-clear')?.addEventListener('click', function () {
+        appState.searchState.stokSku = '';
+        appState.stokSkuPage = 1;
+        var s = byId('search-stok-sku') as HTMLInputElement | null;
+        if (s) { s.value = ''; s.focus(); }
+        updateSkuTableInPlace();
+      });
+
+      byId('stok-sku-sort')?.addEventListener('change', function (e) {
+        appState.stokSkuSort = (targetEl(e).value as any) || 'qty_desc';
+        appState.stokSkuPage = 1;
+        updateSkuTableInPlace();
+      });
+
+      root.querySelectorAll('[data-sskf]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          appState.stokSkuFilter = b.getAttribute('data-sskf') || 'all';
+          appState.stokSkuPage = 1;
+          renderApp();
+        });
+      });
+
+      byId('stok-sku-cam-btn')?.addEventListener('click', function () {
+        openCameraScanner(function (code) {
+          var nb = normBarcode(code);
+          var ns = normSku(code);
+          var m = findMasterByBarcode(d.master, nb) || findMasterBySku(d.master, ns);
+          appState.searchState.stokSku = (m && (m.sku || m.barcode)) || code;
+          appState.stokSkuPage = 1;
+          renderApp();
+        });
+      });
+
+      byId('copy-stok-sku-btn')?.addEventListener('click', function () {
+        var latestFiltered = getFilteredSkuList();
+        openCopyTSV('Salin ALL STOCK PER SKU', ['No', 'SKU', 'Barcode', 'Nama Barang', 'Total Stok', 'Jumlah Lokasi', 'Status'], latestFiltered.map(function (r, idx) {
+          return [idx + 1, r.sku, r.barcodes.join(', ') || '-', r.nama, r.totalQty, r.locationCount, r.statusLabel];
+        }));
+      });
+
+      byId('stok-export-xlsx-btn')?.addEventListener('click', exportAllDatabaseExcel);
+      bindSkuPaginationEvents();
+      return;
     }
-    updateStokTableInPlace();
-  });
 
-  byId('stok-cat-filter').addEventListener('change', function (e) {
-    appState.stokCategoryFilter = targetEl(e).value;
-    renderApp();
-  });
+    // === TAB DEFAULT: STOK PER LOKASI ===
+    var getFilteredStokRows = function () {
+      return filterStokRowsGlobal(an.rows, d, an, {
+        stokFilter: appState.stokFilter,
+        categoryFilter: appState.stokCategoryFilter,
+        query: appState.searchState.stok
+      });
+    };
 
-  byId('stok-cam-btn').addEventListener('click', function () {
-    openCameraScanner(function (code) {
-      var nb = normBarcode(code);
-      var ns = normSku(code);
-      var m = findMasterByBarcode(d.master, nb) || findMasterBySku(d.master, ns);
-      var rowHit = !m ? an.rows.find(function (r) { return normBarcode(r.barcode) === nb || normSku(r.sku) === ns; }) : null;
-      appState.searchState.stok = (m && m.nama) || (rowHit && rowHit.nama) || code;
+    var buildStokTbodyHtml = function (list: any[]) {
+      if (list.length === 0) {
+        return '<tr><td colspan="' + (canViewStockHistory ? '8' : '7') + '" class="muted" style="text-align:center;padding:28px">' +
+          ((an && an.rows && an.rows.length === 0) ? 'Belum ada data stok aktif di gudang ini.' : 'Tidak ada barang dengan kata kunci atau filter tersebut.') +
+          '</td></tr>';
+      }
+      return list.map(function (r) {
+        var statusMeta = getStokStatusMeta(r.qty, d.min);
+        var badge = '<span class="badge ' + statusMeta.badgeCls + '">' + esc(statusMeta.label) + '</span>';
+        var eb = an.skuExpMap[normSku(r.sku)];
+        var expCell = '<span class="muted">-</span>';
+        if (eb) {
+          expCell = '<span class="badge ' + eb.expInfo.badgeCls + '">' + esc(eb.exp) + ' · ' + esc(eb.expInfo.label) + '</span>';
+        }
+        return '<tr>' +
+          '<td><span class="masuk-loc-pill">' + esc(r.lok) + '</span></td>' +
+          '<td class="mono">' + esc(r.barcode || '-') + '</td>' +
+          '<td class="mono">' + esc(r.sku) + '</td>' +
+          '<td><div><strong>' + esc(r.nama || '-') + '</strong></div><div class="muted" style="font-size:11.5px">' + esc(r.kategori || 'Lainnya') + '</div></td>' +
+          '<td>' + expCell + '</td>' +
+          '<td class="right num"><strong>' + fmtNum(r.qty) + '</strong></td>' +
+          '<td>' + badge + '</td>' +
+          (canViewStockHistory ? '<td class="right"><button type="button" class="btn btn-sm" data-stok-detail-sku="' + esc(r.sku) + '" data-stok-detail-bc="' + esc(r.barcode || '') + '">Riwayat</button></td>' : '') +
+          '</tr>';
+      }).join('');
+    };
+
+    var rows = getFilteredStokRows();
+    var totalShownQty = rows.reduce(function (s, r) { return s + r.qty; }, 0);
+    var stokPaged = buildPaginationSlice(rows, appState.stokPage, appState.stokPageSize);
+    appState.stokPage = stokPaged.currentPage;
+
+    html += '<div class="card">' +
+      '<div class="field" style="margin-bottom:12px">' +
+      '<label for="search-stok">Cari Semua Kolom (Lokasi, Barcode, SKU, Nama Barang, Expire, Stok, Status)</label>' +
+      '<div class="scan-row">' +
+      '<div class="search-wrap" style="max-width:none;flex:1">' +
+      '<input id="search-stok" type="search" class="input" placeholder="Ketik lokasi, barcode, SKU, nama barang, info expire, qty stok, atau status…" value="' + esc(appState.searchState.stok) + '" autocomplete="off" />' +
+      '<span class="search-kbd">/</span>' +
+      '</div>' +
+      '<button type="button" class="btn btn-sm" id="stok-search-clear"' + (appState.searchState.stok ? '' : ' style="display:none"') + '>Hapus Cari</button>' +
+      '<button type="button" class="btn" id="stok-cam-btn">Kamera</button>' +
+      '</div>' +
+      '</div>' +
+      '<div class="toolbar">' +
+      '<select id="stok-cat-filter" class="input filter-select" aria-label="Filter kategori produk">' +
+      '<option value="">Semua Kategori</option>' +
+      allCats.map(function (c) {
+        return '<option value="' + esc(c) + '"' + (appState.stokCategoryFilter === c ? ' selected' : '') + '>' + esc(c) + '</option>';
+      }).join('') +
+      '</select>' +
+      '<div class="seg-group" role="tablist">' +
+      '<button type="button" class="seg-btn' + (appState.stokFilter === 'all' ? ' active' : '') + '" data-sf="all">Semua</button>' +
+      '<button type="button" class="seg-btn' + (appState.stokFilter === 'ada' ? ' active' : '') + '" data-sf="ada">Ada Stok</button>' +
+      '<button type="button" class="seg-btn' + (appState.stokFilter === 'menipis' ? ' active' : '') + '" data-sf="menipis">Menipis (≤' + fmtNum(d.min) + ')</button>' +
+      '<button type="button" class="seg-btn' + (appState.stokFilter === 'kosong' ? ' active' : '') + '" data-sf="kosong">Kosong</button>' +
+      '<button type="button" class="seg-btn' + (appState.stokFilter === 'minus' ? ' active' : '') + '" data-sf="minus">Minus</button>' +
+      '</div>' +
+      (canViewStockHistory ? '<button type="button" class="btn" id="copy-stok-btn">Salin ke Sheets</button>' : '') +
+      '<button type="button" class="btn" id="stok-export-xlsx-btn">' + iconSvg('download') + '<span>Download Excel (.xlsx)</span></button>' +
+      '</div>' +
+      '<div id="stok-summary-bar" class="muted" style="font-size:12.5px;margin-bottom:10px">Total cocok: <strong class="num">' + fmtNum(rows.length) + '</strong> baris stok · Total Qty: <strong class="num">' + fmtNum(totalShownQty) + ' PCS</strong>' +
+      (appState.stokCategoryFilter ? ' · Kategori: <strong>' + esc(appState.stokCategoryFilter) + '</strong>' : '') +
+      (appState.searchState.stok.trim() ? ' · Kata kunci: <strong>' + esc(appState.searchState.stok.trim()) + '</strong>' : '') +
+      '</div>' +
+      '<div class="table-wrap"><table><thead><tr><th>Lokasi</th><th>Barcode</th><th>SKU</th><th>Nama Barang</th><th>Info Expire</th><th class="right">Stok</th><th>Status</th>' + (canViewStockHistory ? '<th class="right">Detail</th>' : '') + '</tr></thead><tbody id="stok-table-body">' +
+      buildStokTbodyHtml(stokPaged.pageItems) +
+      '</tbody></table></div>' +
+      buildPaginationBarHtml('stok', stokPaged) +
+      '</div>';
+
+    root.innerHTML = html;
+
+    var bindStokPaginationEvents = function () {
+      byId('stok-page-size')?.addEventListener('change', function (e) {
+        appState.stokPageSize = Number(targetEl(e).value || 50);
+        appState.stokPage = 1;
+        updateStokTableInPlace();
+      });
+      root.querySelectorAll('[data-stok-page]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var nextP = Number(btn.getAttribute('data-stok-page') || 1);
+          if (isNaN(nextP) || nextP < 1) return;
+          appState.stokPage = nextP;
+          updateStokTableInPlace();
+        });
+      });
+    };
+
+    var updateStokTableInPlace = function () {
+      rows = getFilteredStokRows();
+      totalShownQty = rows.reduce(function (s, r) { return s + r.qty; }, 0);
+      var paged = buildPaginationSlice(rows, appState.stokPage, appState.stokPageSize);
+      appState.stokPage = paged.currentPage;
+
+      var tbody = byId('stok-table-body');
+      if (tbody) tbody.innerHTML = buildStokTbodyHtml(paged.pageItems);
+
+      var summary = byId('stok-summary-bar');
+      if (summary) {
+        summary.innerHTML = 'Total cocok: <strong class="num">' + fmtNum(rows.length) + '</strong> baris stok · Total Qty: <strong class="num">' + fmtNum(totalShownQty) + ' PCS</strong>' +
+          (appState.stokCategoryFilter ? ' · Kategori: <strong>' + esc(appState.stokCategoryFilter) + '</strong>' : '') +
+          (appState.searchState.stok.trim() ? ' · Kata kunci: <strong>' + esc(appState.searchState.stok.trim()) + '</strong>' : '');
+      }
+
+      var oldPag = byId('stok-pagination-bar');
+      if (oldPag) {
+        oldPag.outerHTML = buildPaginationBarHtml('stok', paged);
+        bindStokPaginationEvents();
+      }
+
+      var clearBtn = byId('stok-search-clear');
+      if (clearBtn) clearBtn.style.display = appState.searchState.stok ? '' : 'none';
+    };
+
+    root.querySelectorAll('[data-stok-view]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        appState.stokViewTab = btn.getAttribute('data-stok-view') === 'sku' ? 'sku' : 'lokasi';
+        renderApp();
+      });
+    });
+
+    var stokTableBody = byId('stok-table-body');
+    if (stokTableBody) {
+      stokTableBody.addEventListener('click', function (e) {
+        var btn = (e.target as Element | null)?.closest('[data-stok-detail-sku]');
+        if (!btn) return;
+        openSkuDetailModal(btn.getAttribute('data-stok-detail-sku'), btn.getAttribute('data-stok-detail-bc'));
+      });
+    }
+
+    byId('search-stok').addEventListener('input', function (e) {
+      appState.searchState.stok = targetEl(e).value;
+      appState.stokPage = 1;
+      updateStokTableInPlace();
+    });
+
+    byId('stok-search-clear')?.addEventListener('click', function () {
+      appState.searchState.stok = '';
+      appState.stokPage = 1;
+      var s = byId('search-stok') as HTMLInputElement | null;
+      if (s) {
+        s.value = '';
+        s.focus();
+      }
+      updateStokTableInPlace();
+    });
+
+    byId('stok-cat-filter').addEventListener('change', function (e) {
+      appState.stokCategoryFilter = targetEl(e).value;
+      appState.stokPage = 1;
       renderApp();
     });
-  });
 
-  root.querySelectorAll('[data-sf]').forEach(function (b) {
-    b.addEventListener('click', function () {
-      appState.stokFilter = b.getAttribute('data-sf');
-      renderApp();
+    byId('stok-cam-btn').addEventListener('click', function () {
+      openCameraScanner(function (code) {
+        var nb = normBarcode(code);
+        var ns = normSku(code);
+        var m = findMasterByBarcode(d.master, nb) || findMasterBySku(d.master, ns);
+        var rowHit = !m ? an.rows.find(function (r) { return normBarcode(r.barcode) === nb || normSku(r.sku) === ns; }) : null;
+        appState.searchState.stok = nb || ns || (m && m.nama) || (rowHit && rowHit.nama) || code;
+        appState.stokPage = 1;
+        renderApp();
+      });
     });
-  });
 
-  byId('copy-stok-btn')?.addEventListener('click', function () {
-    var latestRows = getFilteredStokRows();
-    openCopyTSV('Salin Tabel Stok', ['Lokasi', 'Barcode', 'SKU', 'Nama Barang', 'Kategori', 'Tgl Expire', 'Status Expire', 'Qty'], latestRows.map(function (r) {
-      var eb = an.skuExpMap[normSku(r.sku)];
-      return [r.lok, r.barcode, r.sku, r.nama, r.kategori || 'Lainnya', eb ? eb.exp : '', eb ? eb.expInfo.label : '', r.qty];
-    }));
-  });
+    root.querySelectorAll('[data-sf]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        appState.stokFilter = b.getAttribute('data-sf');
+        appState.stokPage = 1;
+        renderApp();
+      });
+    });
 
-  byId('stok-export-xlsx-btn')?.addEventListener('click', exportAllDatabaseExcel);
+    byId('copy-stok-btn')?.addEventListener('click', function () {
+      var latestRows = getFilteredStokRows();
+      openCopyTSV('Salin Tabel Stok', ['Lokasi', 'Barcode', 'SKU', 'Nama Barang', 'Kategori', 'Tgl Expire', 'Status Expire', 'Qty'], latestRows.map(function (r) {
+        var eb = an.skuExpMap[normSku(r.sku)];
+        return [r.lok, r.barcode, r.sku, r.nama, r.kategori || 'Lainnya', eb ? eb.exp : '', eb ? eb.expInfo.label : '', r.qty];
+      }));
+    });
+
+    byId('stok-export-xlsx-btn')?.addEventListener('click', exportAllDatabaseExcel);
+    bindStokPaginationEvents();
+  } catch (err: any) {
+    root.innerHTML = html +
+      '<div class="card"><div class="inline-alert err" style="margin:0">' +
+      'Terjadi kesalahan saat menampilkan data Stock Aktif: ' + esc((err && err.message) || 'Data tidak valid') +
+      '</div></div>';
+  }
 }
 
 // === HALAMAN 8: SEMUA GUDANG ===

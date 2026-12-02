@@ -14,6 +14,7 @@ export const THEME_KEY = 'sgp1_theme';
 export const FIELDS = [
   'master',
   'lokasi',
+  'suppliers',
   'opening',
   'allstock',
   'masuk',
@@ -206,8 +207,14 @@ export interface AppStateContainer {
   sharedSyncState: SharedSyncState;
   currentTab: string;
   searchState: SearchFilterState;
+  stokViewTab: 'lokasi' | 'sku';
   stokFilter: string;
+  stokSkuFilter: string;
   stokCategoryFilter: string;
+  stokPage: number;
+  stokSkuPage: number;
+  stokPageSize: number;
+  stokSkuSort: 'qty_desc' | 'qty_asc' | 'nama_asc' | 'sku_asc';
   defectFilter: string;
   expFilter: string;
   otherMenusOpen: boolean;
@@ -216,6 +223,21 @@ export interface AppStateContainer {
   inboundFrom: string;
   inboundTo: string;
   inboundSearch: string;
+  inboundRegisterOpen: boolean;
+  suratJalanDraft: {
+    adminName: string;
+    tgl: string;
+    supplier: string;
+    po_delivery_number: string;
+    vehicle_plate_number: string;
+    driver_name: string;
+    manualOpen: boolean;
+    editRegisterIdx: number | null;
+    manualProductText: string;
+    manualBarcode: string;
+    manualSku: string;
+    manualQty: string;
+  };
   masukPeriod: string;
   masukFrom: string;
   masukTo: string;
@@ -225,6 +247,11 @@ export interface AppStateContainer {
   keluarTo: string;
   reportFilter: ReportFilterState;
   masterSearch: string;
+  lokasiSearch: string;
+  masterEditIdx: number | null;
+  lokasiEditIdx: number | null;
+  masterInputMode: 'single' | 'bulk';
+  lokasiInputMode: 'single' | 'bulk';
   rapidScanKeluar: boolean;
   lastRapidKeluarId: string;
   settingsTab: string;
@@ -301,9 +328,15 @@ export const appState: AppStateContainer = {
     initialCloudLoaded: false,
   },
   currentTab: savedTabOnBoot || 'masuk',
-  searchState: { masuk: '', keluar: '', stok: '', semua: '', pindah: '', defect: '', expire: '' },
+  searchState: { masuk: '', keluar: '', stok: '', stokSku: '', semua: '', pindah: '', defect: '', expire: '' },
+  stokViewTab: 'lokasi',
   stokFilter: 'all',
+  stokSkuFilter: 'all',
   stokCategoryFilter: '',
+  stokPage: 1,
+  stokSkuPage: 1,
+  stokPageSize: 50,
+  stokSkuSort: 'qty_desc',
   defectFilter: 'KARANTINA',
   expFilter: 'alert',
   otherMenusOpen: false,
@@ -312,6 +345,21 @@ export const appState: AppStateContainer = {
   inboundFrom: '',
   inboundTo: '',
   inboundSearch: '',
+  inboundRegisterOpen: true,
+  suratJalanDraft: {
+    adminName: '',
+    tgl: '',
+    supplier: '',
+    po_delivery_number: '',
+    vehicle_plate_number: '',
+    driver_name: '',
+    manualOpen: false,
+    editRegisterIdx: null,
+    manualProductText: '',
+    manualBarcode: '',
+    manualSku: '',
+    manualQty: '',
+  },
   masukPeriod: 'all',
   masukFrom: '',
   masukTo: '',
@@ -321,6 +369,11 @@ export const appState: AppStateContainer = {
   keluarTo: '',
   reportFilter: { category: 'all', period: 'all', from: '', to: '', status: 'all', q: '' },
   masterSearch: '',
+  lokasiSearch: '',
+  masterEditIdx: null,
+  lokasiEditIdx: null,
+  masterInputMode: 'single',
+  lokasiInputMode: 'single',
   rapidScanKeluar: false,
   lastRapidKeluarId: '',
   settingsTab: 'role',

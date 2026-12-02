@@ -118,6 +118,10 @@ function bindGlobalControls(): void {
       appState.W.cur = val;
       appState.keluarEditId = '';
       appState.masukEditId = '';
+      appState.masterEditIdx = null;
+      appState.lokasiEditIdx = null;
+      appState.stokPage = 1;
+      appState.stokSkuPage = 1;
       appState.scanPref.lastLoc = '';
       appState.lastRapidKeluarId = '';
       saveRegistry();

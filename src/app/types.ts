@@ -15,6 +15,7 @@ export interface WarehouseRegistry {
 export interface WarehouseData {
   master: any[];
   lokasi: any[];
+  suppliers: string[];
   opening: any[];
   allstock: any[];
   masuk: any[];
@@ -84,6 +85,7 @@ export interface SearchFilterState {
   masuk: string;
   keluar: string;
   stok: string;
+  stokSku: string;
   semua: string;
   pindah: string;
   defect: string;

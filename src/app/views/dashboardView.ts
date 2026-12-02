@@ -1,6 +1,7 @@
 import { getMasukInboundMatch, isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
 import { buildSampleData, isLocalDevEnvironment } from '../core/seedData.ts';
 import { computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku } from '../core/stockEngine.ts';
+import { normalizeSuratJalanRecord } from '../core/suratJalan.ts';
 import { curData, getWhMeta, whPrefix, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { openCameraScanner, playBeep } from '../services/scannerService.ts';
 import { buildDailyWhatsappReport, openWhatsappSlipModal } from '../services/transactionService.ts';
@@ -216,12 +217,36 @@ export function renderDashboard(root, d, an) {
       if (!matchesDatePeriod(r.tgl, rf.period, rf.from, rf.to)) return false;
       if (!matchStatus(r)) return false;
       var im = adminMatchFn(r);
-      return matchSearch([r.tgl, r.supplier, r.driver, r.noPlat, im.noDoc || r.noDoc, r.barcode, r.sku, r.nama, r.lok, r.by, r.ancanthoBy, r.ancanthoKet]);
+      return matchSearch([
+        r.tgl,
+        im.supplier || r.supplier,
+        im.driver_name || r.driver_name || r.driver,
+        im.vehicle_plate_number || r.vehicle_plate_number || r.noPlat,
+        im.noDoc || r.noDoc,
+        im.po_delivery_number || r.po_delivery_number,
+        r.barcode,
+        r.sku,
+        r.nama,
+        r.lok,
+        r.by,
+        r.ancanthoBy,
+        r.ancanthoKet
+      ]);
     });
 
-    var suratJalanRegisterRows = (registerAll || []).slice().reverse().filter(function (ib) {
+    var suratJalanRegisterRows = (registerAll || []).slice().reverse().map(normalizeSuratJalanRecord).filter(function (ib) {
       if (!matchesDatePeriod(ib.tgl, rf.period, rf.from, rf.to)) return false;
-      return matchSearch([ib.tgl, ib.supplier, ib.driver, ib.noPlat, ib.noDoc, ib.barcode, ib.sku, ib.nama]);
+      return matchSearch([
+        ib.tgl,
+        ib.supplier,
+        ib.noDoc,
+        ib.po_delivery_number,
+        ib.vehicle_plate_number,
+        ib.driver_name,
+        ib.barcode,
+        ib.sku,
+        ib.nama
+      ]);
     });
 
     var previewRows: any[] = [];
@@ -269,6 +294,15 @@ export function renderDashboard(root, d, an) {
       suratJalanQueueRows.forEach(function (r) {
         var done = isMasukAncanthoDone(r);
         var im = adminMatchFn(r);
+        var docNum = im.po_delivery_number || im.noDoc || '';
+        var docRefs = docNum
+          ? ('PO/SJ ' + docNum + (im.po_delivery_number && im.noDoc && im.noDoc !== im.po_delivery_number ? ' · Doc ' + im.noDoc : ''))
+          : '';
+        var transportInfo = [
+          im.supplier || r.supplier || '',
+          im.vehicle_plate_number || '',
+          im.driver_name || ''
+        ].filter(Boolean).join(' · ');
         previewRows.push({
           tgl: r.tgl || '-',
           kat: 'Surat Jalan',
@@ -276,13 +310,13 @@ export function renderDashboard(root, d, an) {
           code: r.barcode || r.sku || '-',
           sku: r.sku || '',
           nama: r.nama || r.sku || '-',
-          lok: (im.noDoc ? ('Doc ' + im.noDoc + ' · ') : '') + (r.lok || '-'),
+          lok: (docRefs ? (docRefs + ' · ') : '') + (r.lok || '-'),
           qty: fmtNum(r.qty),
           rawQty: Number(r.qty || 0),
           status: im.label + (done ? ' · Done' : ''),
           stCls: done ? 'badge-ok' : im.cls,
           pic: r.by || '-',
-          ket: r.supplier || r.ancanthoKet || ''
+          ket: transportInfo || r.ancanthoKet || ''
         });
       });
     }

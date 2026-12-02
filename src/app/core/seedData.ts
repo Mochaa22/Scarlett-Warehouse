@@ -118,6 +118,7 @@ export function buildSampleData() {
   return {
     master: master,
     lokasi: lokasi,
+    suppliers: [],
     opening: opening,
     allstock: opening.map(function (x) { return Object.assign({}, x); }),
     masuk: masuk,

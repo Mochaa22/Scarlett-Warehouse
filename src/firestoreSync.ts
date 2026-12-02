@@ -45,6 +45,7 @@ export interface WarehouseMetaCloud {
 export interface WarehouseDataCloud {
   master: Array<Record<string, unknown>>;
   lokasi: string[];
+  suppliers: string[];
   opening: Array<Record<string, unknown>>;
   allstock: Array<Record<string, unknown>>;
   masuk: Array<Record<string, unknown>>;
@@ -143,7 +144,7 @@ function fnv1aHex(input: string): string {
   return (h1 >>> 0).toString(36) + '_' + (h2 >>> 0).toString(36);
 }
 
-function deterministicCatalogId(kind: 'master' | 'lokasi' | 'opening' | 'allstock', key: string): string {
+function deterministicCatalogId(kind: 'master' | 'lokasi' | 'supplier' | 'opening' | 'allstock', key: string): string {
   const cached = catalogIdCache.get(`${kind}:${key}`);
   if (cached) return cached;
   const generated = `cat_${kind}_${fnv1aHex(key)}`.slice(0, 128);
@@ -151,8 +152,8 @@ function deterministicCatalogId(kind: 'master' | 'lokasi' | 'opening' | 'allstoc
   return generated;
 }
 
-function catalogIdentityKey(kind: 'master' | 'lokasi' | 'opening' | 'allstock', item: unknown): string {
-  if (kind === 'lokasi') {
+function catalogIdentityKey(kind: 'master' | 'lokasi' | 'supplier' | 'opening' | 'allstock', item: unknown): string {
+  if (kind === 'lokasi' || kind === 'supplier') {
     return String(item ?? '').trim().toUpperCase();
   }
   const rec = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
@@ -688,6 +689,7 @@ function emptyWarehouseData(): WarehouseDataCloud {
   return {
     master: [],
     lokasi: [],
+    suppliers: [],
     opening: [],
     allstock: [],
     masuk: [],
@@ -776,6 +778,12 @@ export async function pullAllWarehousesFromFirestore(): Promise<CloudWarehouseSn
             catalogIdCache.set(`lokasi:${lokStr.toUpperCase()}`, docSnap.id);
             wd.lokasi.push(lokStr);
           }
+        } else if (kind === 'supplier') {
+          const supStr = String(c.nama || '').trim();
+          if (supStr) {
+            catalogIdCache.set(`supplier:${supStr.toUpperCase()}`, docSnap.id);
+            wd.suppliers.push(supStr);
+          }
         } else if (kind === 'opening' || kind === 'allstock') {
           const item = {
             lok: String(c.lok || ''),
@@ -817,9 +825,19 @@ export async function pullAllWarehousesFromFirestore(): Promise<CloudWarehouseSn
           ancanthoAt: String(t.ancanthoAt || ''),
         };
         if (t.supplier) base.supplier = String(t.supplier);
-        if (t.driver) base.driver = String(t.driver);
-        if (t.noPlat) base.noPlat = String(t.noPlat);
-        if (t.noDoc) base.noDoc = String(t.noDoc);
+        const driverName = String(t.driver_name || t.driver || '');
+        const vehiclePlate = String(t.vehicle_plate_number || t.noPlat || '');
+        const poDelivery = String(t.po_delivery_number || t.noDoc || '');
+        if (driverName) {
+          base.driver = driverName;
+          base.driver_name = driverName;
+        }
+        if (vehiclePlate) {
+          base.noPlat = vehiclePlate;
+          base.vehicle_plate_number = vehiclePlate;
+        }
+        if (t.noDoc || poDelivery) base.noDoc = String(t.noDoc || poDelivery);
+        if (poDelivery) base.po_delivery_number = poDelivery;
         if (t.pairId) base.pairId = String(t.pairId);
         if (t.partnerWhId) base.partnerWhId = String(t.partnerWhId);
         if (t.defectRefId) base.defectRefId = String(t.defectRefId);
@@ -922,13 +940,19 @@ export async function pullAllWarehousesFromFirestore(): Promise<CloudWarehouseSn
 
       inbDocs.forEach((docSnap) => {
         const ib = docSnap.data();
+        const driverName = String(ib.driver_name || ib.driver || '');
+        const vehiclePlate = String(ib.vehicle_plate_number || ib.noPlat || '');
+        const poDelivery = String(ib.po_delivery_number || '');
         wd.inboundRegister.push({
           id: docSnap.id,
           tgl: String(ib.tgl || ''),
           supplier: String(ib.supplier || ''),
-          driver: String(ib.driver || ''),
-          noPlat: String(ib.noPlat || ''),
+          driver: driverName,
+          noPlat: vehiclePlate,
           noDoc: String(ib.noDoc || ''),
+          po_delivery_number: poDelivery,
+          vehicle_plate_number: vehiclePlate,
+          driver_name: driverName,
           barcode: String(ib.barcode || ''),
           sku: String(ib.sku || ''),
           nama: String(ib.nama || ''),
@@ -1027,7 +1051,7 @@ function serializeWarehouseRoot(
 function serializeCatalogRecord(
   wid: string,
   itemId: string,
-  kind: 'master' | 'lokasi' | 'opening' | 'allstock',
+  kind: 'master' | 'lokasi' | 'supplier' | 'opening' | 'allstock',
   raw: unknown,
   uid: string,
   memberEmails: string[],
@@ -1046,6 +1070,23 @@ function serializeCatalogRecord(
       nama: '',
       kategori: '',
       lok: clampStr(raw, 128),
+      qty: 0,
+      memberEmails,
+      createdAt: stamps.createdAt,
+      updatedAt: stamps.updatedAt,
+    };
+  }
+  if (kind === 'supplier') {
+    return {
+      id: itemId,
+      warehouseId: wid,
+      ownerId: stamps.ownerId,
+      kind: 'supplier',
+      barcode: '',
+      sku: '',
+      nama: clampStr(raw, 128),
+      kategori: '',
+      lok: '',
       qty: 0,
       memberEmails,
       createdAt: stamps.createdAt,
@@ -1112,9 +1153,21 @@ function serializeTransactionRecord(
     updatedAt: stamps.updatedAt,
   };
   if (r.supplier) docObj.supplier = clampStr(r.supplier, 128);
-  if (r.driver) docObj.driver = clampStr(r.driver, 128);
-  if (r.noPlat) docObj.noPlat = clampStr(r.noPlat, 128);
-  if (r.noDoc) docObj.noDoc = clampStr(r.noDoc, 128);
+  const driverName = clampStr(r.driver_name ?? r.driver, 128);
+  const vehiclePlate = clampStr(r.vehicle_plate_number ?? r.noPlat, 128);
+  const poDelivery = clampStr(r.po_delivery_number ?? r.noDoc, 128);
+  if (driverName) {
+    docObj.driver = driverName;
+    docObj.driver_name = driverName;
+  }
+  if (vehiclePlate) {
+    docObj.noPlat = vehiclePlate;
+    docObj.vehicle_plate_number = vehiclePlate;
+  }
+  if (poDelivery) {
+    docObj.noDoc = clampStr(r.noDoc ?? poDelivery, 128);
+    docObj.po_delivery_number = poDelivery;
+  }
   if (r.pairId) docObj.pairId = clampStr(r.pairId, 128);
   if (r.partnerWhId) docObj.partnerWhId = clampStr(r.partnerWhId, 128);
   if (r.defectRefId) docObj.defectRefId = clampStr(r.defectRefId, 128);
@@ -1285,15 +1338,21 @@ function serializeInboundRecord(
 ): DocumentData {
   const path = `warehouses/${wid}/inboundRegister/${entryId}`;
   const stamps = ownerAndTimestampsForPath(path, isUpdate, uid);
+  const driverName = clampStr(r.driver_name ?? r.driver, 128);
+  const vehiclePlate = clampStr(r.vehicle_plate_number ?? r.noPlat, 128);
+  const poDelivery = clampStr(r.po_delivery_number, 128);
   return {
     id: entryId,
     warehouseId: wid,
     ownerId: stamps.ownerId,
     tgl: clampStr(r.tgl, 32),
     supplier: clampStr(r.supplier, 128),
-    driver: clampStr(r.driver, 128),
-    noPlat: clampStr(r.noPlat, 128),
+    driver: driverName,
+    noPlat: vehiclePlate,
     noDoc: clampStr(r.noDoc, 128),
+    po_delivery_number: poDelivery,
+    vehicle_plate_number: vehiclePlate,
+    driver_name: driverName,
     barcode: clampStr(r.barcode, 128),
     sku: clampStr(r.sku, 128),
     nama: clampStr(r.nama, 256),
@@ -1306,7 +1365,7 @@ function serializeInboundRecord(
 }
 
 function mapCatalogArray(
-  kind: 'master' | 'lokasi' | 'opening' | 'allstock',
+  kind: 'master' | 'lokasi' | 'supplier' | 'opening' | 'allstock',
   arr: unknown[]
 ): Map<string, unknown> {
   const m = new Map<string, unknown>();
@@ -1389,8 +1448,9 @@ export async function pushWarehouseSnapshotDiffToFirestore(
     if (nextMetaMap.has(wid)) continue;
     const prevWh = prevSnap?.warehouses?.[wid];
     if (prevWh) {
-      (['master', 'lokasi', 'opening', 'allstock'] as const).forEach((kind) => {
-        mapCatalogArray(kind, prevWh[kind]).forEach((_val, docId) => {
+      (['master', 'lokasi', 'suppliers', 'opening', 'allstock'] as const).forEach((arrKey) => {
+        const kind = arrKey === 'suppliers' ? 'supplier' : arrKey;
+        mapCatalogArray(kind, prevWh[arrKey]).forEach((_val, docId) => {
           phase4DeleteChildOps.push({ kind: 'delete', path: `warehouses/${wid}/catalog/${docId}` });
         });
       });
@@ -1446,9 +1506,10 @@ export async function pushWarehouseSnapshotDiffToFirestore(
     }
 
     // Catalog kinds
-    (['master', 'lokasi', 'opening', 'allstock'] as const).forEach((kind) => {
-      const prevMap = mapCatalogArray(kind, prevWh?.[kind] || []);
-      const nextMap = mapCatalogArray(kind, nextWh[kind] || []);
+    (['master', 'lokasi', 'suppliers', 'opening', 'allstock'] as const).forEach((arrKey) => {
+      const kind = arrKey === 'suppliers' ? 'supplier' : arrKey;
+      const prevMap = mapCatalogArray(kind, prevWh?.[arrKey] || []);
+      const nextMap = mapCatalogArray(kind, nextWh[arrKey] || []);
 
       prevMap.forEach((_v, itemId) => {
         if (!nextMap.has(itemId)) {
