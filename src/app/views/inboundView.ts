@@ -1,3 +1,4 @@
+import { filterActiveRecords, formatLegacyOrWibTimestamp, formatWibDateTime, getRecordCreator, getRecordTxTimestamp, getRecordUpdatedTimestamp, isRecordDeleted, recordAuditEvent, stampSoftDeleteMetadata, stampUpdateMetadata } from '../core/auditTimestamp.ts';
 import { getMasukInboundMatch, isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
 import { computeWarehouseAnalysis } from '../core/stockEngine.ts';
 import {
@@ -21,6 +22,7 @@ import {
   openSupplierManagerModal,
   openSuratJalanDetailModal,
   openTextModal,
+  openTransactionDetailModal,
   pageHeaderHtml,
   showToast,
 } from '../ui/feedback.ts';
@@ -46,11 +48,13 @@ export function getAdminInboundMatches(rows, register) {
   }
   var totals = new Map();
   var documents = new Map();
-  rows.forEach(function (row) {
+  (rows || []).forEach(function (row) {
+    if (!row || isRecordDeleted(row)) return;
     var key = productKey(row);
     totals.set(key, (totals.get(key) || 0) + Number(row.qty || 0));
   });
   (register || []).forEach(function (rawRow) {
+    if (!rawRow || isRecordDeleted(rawRow)) return;
     var row = normalizeSuratJalanRecord(rawRow);
     var docRef = row.noDoc || row.po_delivery_number;
     if (!row.tgl || !docRef || !row.sku || !(Number(row.qty) > 0)) return;
@@ -110,13 +114,13 @@ export function getAdminInboundMatches(rows, register) {
 }
 
 function buildCombinedSuratJalanRows(dNow: any): any[] {
-  var base = Array.isArray(dNow.inboundRegister) ? dNow.inboundRegister.map(normalizeSuratJalanRecord) : [];
+  var base = filterActiveRecords(dNow.inboundRegister).map(normalizeSuratJalanRecord);
   var seen = new Set(
     base.map(function (item) {
       return JSON.stringify([item.tgl, item.supplier, item.po_delivery_number || item.noDoc, item.sku, item.barcode]);
     })
   );
-  (dNow.masuk || []).forEach(function (r: any) {
+  filterActiveRecords(dNow.masuk).forEach(function (r: any) {
     var docRef = String(r.po_delivery_number || r.noDoc || '').trim();
     if (!docRef) return;
     var normRow = normalizeSuratJalanRecord({
@@ -132,6 +136,11 @@ function buildCombinedSuratJalanRows(dNow: any): any[] {
       nama: r.nama || '',
       exp: r.exp || '',
       qty: r.inboundQty !== null && r.inboundQty !== undefined && r.inboundQty !== '' ? Number(r.inboundQty) : Number(r.qty || 0),
+      tx_at: r.tx_at,
+      created_at: r.created_at,
+      created_by: r.created_by,
+      updated_at: r.updated_at,
+      updated_by: r.updated_by,
     });
     var k = JSON.stringify([normRow.tgl, normRow.supplier, normRow.po_delivery_number || normRow.noDoc, normRow.sku, normRow.barcode]);
     if (!seen.has(k)) {
@@ -144,9 +153,10 @@ function buildCombinedSuratJalanRows(dNow: any): any[] {
 
 export function renderInbound(root, d, _an) {
   var expMonths = Number(d.expMonths || 7);
-  var allMasuk = (d.masuk || []).slice().reverse();
+  var allMasuk = filterActiveRecords(d.masuk).slice().reverse();
   var registerKey = whPrefix(appState.W.cur) + 'inboundRegister';
-  var registerAll = Array.isArray(d.inboundRegister) ? d.inboundRegister : safeGet(registerKey, []);
+  var registerAllRaw = Array.isArray(d.inboundRegister) ? d.inboundRegister : safeGet(registerKey, []);
+  var registerAll = filterActiveRecords(registerAllRaw);
   var adminMatch = getAdminInboundMatches(allMasuk, registerAll);
 
   var pendingRows = allMasuk.filter(function (r) { return !isMasukAncanthoDone(r); });
@@ -209,16 +219,17 @@ export function renderInbound(root, d, _an) {
   });
   var shownAdmin = rowsAdmin.slice(0, 120);
 
-  var filteredRegIndexed = (registerAll || [])
+  var filteredRegIndexed = (registerAllRaw || [])
     .map(function (rawIb, origIdx) {
       return { raw: rawIb, norm: normalizeSuratJalanRecord(rawIb), origIdx: origIdx };
     })
+    .filter(function (item) { return item.raw && !isRecordDeleted(item.raw); })
     .reverse()
     .filter(function (item) {
       var ib = item.norm;
       if (!matchesDatePeriod(ib.tgl, appState.inboundPeriod, appState.inboundFrom, appState.inboundTo)) return false;
       if (!qInb) return true;
-      return [ib.tgl, ib.supplier, ib.noDoc, ib.po_delivery_number, ib.vehicle_plate_number, ib.driver_name, ib.barcode, ib.sku, ib.nama]
+      return [ib.tgl, ib.supplier, ib.noDoc, ib.po_delivery_number, ib.vehicle_plate_number, ib.driver_name, ib.barcode, ib.sku, ib.nama, getRecordTxTimestamp(item.raw), getRecordCreator(item.raw)]
         .join(' ')
         .toUpperCase()
         .indexOf(qInb) >= 0;
@@ -266,7 +277,7 @@ export function renderInbound(root, d, _an) {
 
     html += '<div class="table-wrap"><table><thead><tr>' +
       '<th style="width:40px;text-align:center"><input type="checkbox" id="inb-select-all" class="masuk-chk" title="Pilih semua baris menunggu" aria-label="Pilih semua baris surat jalan" /></th>' +
-      '<th>Stockkeeper &amp; Lokasi</th>' +
+      '<th>Waktu &amp; Dibuat Oleh</th>' +
       '<th>Produk &amp; Expire</th>' +
       '<th class="right">Qty SK</th>' +
       '<th style="min-width:120px">Qty Surat Jalan &amp; Match</th>' +
@@ -307,7 +318,7 @@ export function renderInbound(root, d, _an) {
             ? '<input type="checkbox" class="masuk-chk" checked disabled title="Sudah Done" aria-label="Sudah Done" />'
             : '<input type="checkbox" class="masuk-chk" data-admin-chk="' + esc(r.id) + '" data-done="false" aria-label="Pilih baris surat jalan untuk Bulk Submit" />') +
           '</td>' +
-          '<td><div><strong>' + esc(r.by || '-') + '</strong></div><div class="muted num" style="font-size:11.5px">' + esc(r.tgl || '-') + '</div><div style="margin-top:4px"><span class="masuk-loc-pill">' + esc(r.lok || '-') + '</span></div></td>' +
+          '<td><div><strong>' + esc(getRecordCreator(r)) + '</strong></div><div class="muted mono ts-cell">' + esc(getRecordTxTimestamp(r)) + '</div><div class="muted mono" style="font-size:11px">Ubah: ' + esc(getRecordUpdatedTimestamp(r)) + '</div><div style="margin-top:4px"><span class="masuk-loc-pill">' + esc(r.lok || '-') + '</span></div></td>' +
           '<td><div class="mono" style="font-size:12px">' + esc(r.barcode || r.sku || '-') + '</div><div style="font-size:12.5px">' + esc(r.nama || '-') + '</div>' + (r.exp ? '<div class="num" style="font-size:11.5px;margin-top:2px">Exp: ' + esc(r.exp) + expBadge + '</div>' : '') + '</td>' +
           '<td class="right num"><strong>+' + fmtNum(r.qty) + '</strong></td>' +
           '<td><div class="sj-qty-stack">' +
@@ -336,9 +347,9 @@ export function renderInbound(root, d, _an) {
           '<input type="text" class="input masuk-admin-inp" data-admin-ket="' + esc(r.id) + '" maxlength="500" value="' + esc(r.ancanthoKet || '') + '" placeholder="Keterangan…" aria-label="Keterangan Admin"' + (isDone ? ' disabled' : '') + ' />' +
           '</div></td>' +
           '<td class="right" style="white-space:nowrap">' +
-          (docNo ? '<button type="button" class="btn btn-sm" data-queue-detail-sj="' + esc(r.id) + '">Detail</button> ' : '') +
+          (docNo ? '<button type="button" class="btn btn-sm" data-queue-detail-sj="' + esc(r.id) + '">Detail SJ</button> ' : '<button type="button" class="btn btn-sm" data-detail-queue-tx="' + esc(r.id) + '">Detail</button> ') +
           (isDone
-            ? '<span class="badge badge-ok">✓ Done</span>' + (r.ancanthoAt ? '<div class="muted num" style="font-size:11px;margin:2px 0">' + esc(r.ancanthoAt) + '</div>' : '') + ' <button type="button" class="btn btn-sm" data-admin-undo="' + esc(r.id) + '">Batal</button>'
+            ? '<span class="badge badge-ok">✓ Done</span>' + (r.ancanthoAt ? '<div class="muted mono ts-cell" style="margin:2px 0">' + esc(formatLegacyOrWibTimestamp(r.ancanthoAt)) + '</div>' : '') + ' <button type="button" class="btn btn-sm" data-admin-undo="' + esc(r.id) + '">Batal</button>'
             : '<button type="button" class="btn btn-primary btn-sm" data-admin-submit="' + esc(r.id) + '">Submit Done</button>') +
           '</td></tr>';
       });
@@ -346,7 +357,8 @@ export function renderInbound(root, d, _an) {
     html += '</tbody></table></div>';
   } else {
     html += '<div class="table-wrap"><table><thead><tr>' +
-      '<th>Tanggal</th>' +
+      '<th>Waktu (WIB)</th>' +
+      '<th>Dibuat Oleh</th>' +
       '<th>Supplier</th>' +
       '<th>No. PO / Surat Jalan</th>' +
       '<th>Plat Kendaraan</th>' +
@@ -354,18 +366,21 @@ export function renderInbound(root, d, _an) {
       '<th>Produk &amp; SKU</th>' +
       '<th>Expired Date</th>' +
       '<th class="right">Total Qty</th>' +
+      '<th>Diubah (WIB)</th>' +
       '<th class="right">Aksi</th>' +
       '</tr></thead><tbody>';
     if (filteredRegIndexed.length === 0) {
-      html += '<tr><td colspan="9" class="muted" style="text-align:center;padding:24px">Belum ada dokumen surat jalan tersimpan.</td></tr>';
+      html += '<tr><td colspan="11" class="muted" style="text-align:center;padding:24px">Belum ada dokumen surat jalan tersimpan.</td></tr>';
     } else {
       filteredRegIndexed.forEach(function (item) {
         var row = item.norm;
+        var rawRec = item.raw;
         var idx = item.origIdx;
         var docDisplay = row.po_delivery_number || row.noDoc || '-';
         var hasExtraRef = Boolean(row.po_delivery_number && row.noDoc && row.noDoc !== row.po_delivery_number);
         html += '<tr>' +
-          '<td class="num">' + esc(row.tgl || '-') + '</td>' +
+          '<td class="mono ts-cell">' + esc(getRecordTxTimestamp(rawRec)) + '</td>' +
+          '<td>' + esc(getRecordCreator(rawRec)) + '</td>' +
           '<td>' + esc(row.supplier || '-') + '</td>' +
           '<td class="mono"><div>' + esc(docDisplay) + '</div>' +
           (hasExtraRef ? '<div class="muted" style="font-size:11px">Ref: ' + esc(row.noDoc) + '</div>' : '') + '</td>' +
@@ -375,6 +390,7 @@ export function renderInbound(root, d, _an) {
           '<div class="muted mono" style="font-size:11.5px">' + esc([row.sku, row.barcode].filter(Boolean).join(' · ') || '-') + '</div></td>' +
           '<td class="num">' + esc(row.exp || '-') + '</td>' +
           '<td class="right num"><strong>' + fmtNum(row.qty) + '</strong></td>' +
+          '<td class="mono ts-cell">' + esc(getRecordUpdatedTimestamp(rawRec)) + '</td>' +
           '<td class="right" style="white-space:nowrap">' +
           '<button class="btn btn-sm" type="button" data-detail-surat-jalan="' + idx + '">Detail</button>' +
           (isAdminRole
@@ -427,18 +443,28 @@ export function renderInbound(root, d, _an) {
       var dNow = curData();
       var regList = Array.isArray(dNow.inboundRegister) ? dNow.inboundRegister : [];
       var rawRow = regList[idx];
-      if (!rawRow) return;
+      if (!rawRow || isRecordDeleted(rawRow)) return;
       var row = normalizeSuratJalanRecord(rawRow);
       var docTitle = row.po_delivery_number || row.noDoc || '-';
       confirmDialog(
         'Hapus Baris Surat Jalan',
-        '<p>Hapus <strong>' + esc(row.nama) + '</strong> dari surat jalan <strong>' + esc(docTitle) + '</strong>?</p>',
+        '<p>Hapus <strong>' + esc(row.nama) + '</strong> dari surat jalan <strong>' + esc(docTitle) + '</strong>? (Disimpan sebagai soft delete di Riwayat Aktivitas)</p>',
         function () {
           var latest = curData();
-          var nextReg = Array.isArray(latest.inboundRegister) ? latest.inboundRegister.slice() : [];
-          if (!nextReg[idx]) return;
-          nextReg.splice(idx, 1);
-          latest.inboundRegister = nextReg;
+          var nextReg = Array.isArray(latest.inboundRegister) ? latest.inboundRegister : [];
+          var targetReg = nextReg[idx];
+          if (!targetReg || isRecordDeleted(targetReg)) return;
+          var beforeReg = Object.assign({}, targetReg);
+          stampSoftDeleteMetadata(targetReg);
+          recordAuditEvent(latest, {
+            module: 'SURAT_JALAN',
+            action: 'SOFT_DELETE',
+            entityId: String(targetReg.id || docTitle || idx),
+            entityLabel: docTitle + ' · ' + (row.nama || row.sku || ''),
+            summary: 'Hapus (soft delete) baris Surat Jalan ' + docTitle + ' (' + (row.nama || row.sku) + ')',
+            before: beforeReg,
+            after: targetReg
+          });
           writeWarehouseData(appState.W.cur, latest);
           showToast('Baris Surat Jalan dihapus', 'ok');
           renderApp();
@@ -511,11 +537,19 @@ export function renderInbound(root, d, _an) {
     if (el && typeof el.focus === 'function') el.focus();
   }
 
+  root.querySelectorAll('[data-detail-queue-tx]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var txId = btn.getAttribute('data-detail-queue-tx') || '';
+      var row = allMasuk.find(function (x) { return String(x.id) === txId; });
+      if (row) openTransactionDetailModal(row, { moduleLabel: 'SURAT JALAN / INBOUND' });
+    });
+  });
+
   root.querySelectorAll('[data-queue-detail-sj]').forEach(function (btn) {
     btn.addEventListener('click', function () {
       var txId = btn.getAttribute('data-queue-detail-sj') || '';
       var dNow = curData();
-      var row = (dNow.masuk || []).find(function (x) { return String(x.id) === txId; });
+      var row = (dNow.masuk || []).find(function (x) { return String(x.id) === txId && !isRecordDeleted(x); });
       if (!row) return;
       var dom = getRowDomElements(txId);
       var match = getAdminInboundMatches(dNow.masuk || [], dNow.inboundRegister || [])(row);
@@ -541,6 +575,11 @@ export function renderInbound(root, d, _an) {
         nama: row.nama || '',
         exp: row.exp || '',
         qty: liveQty,
+        tx_at: row.tx_at,
+        created_at: row.created_at,
+        created_by: row.created_by,
+        updated_at: row.updated_at,
+        updated_by: row.updated_by,
       });
       openSuratJalanDetailModal(target, buildCombinedSuratJalanRows(dNow), getWhMeta(appState.W.cur).nama);
     });
@@ -570,17 +609,30 @@ export function renderInbound(root, d, _an) {
           var dNow = curData();
           var updated = 0;
           (dNow.masuk || []).forEach(function (r) {
-            if (isMasukAncanthoDone(r)) return;
+            if (!r || isRecordDeleted(r) || isMasukAncanthoDone(r)) return;
             var bc = normBarcode(r.barcode);
             var sk = normSku(r.sku);
+            var beforeRow = Object.assign({}, r);
             if (Object.prototype.hasOwnProperty.call(qtyMap, bc)) {
               r.inboundQty = qtyMap[bc];
+              stampUpdateMetadata(r, beforeRow);
               updated += 1;
             } else if (Object.prototype.hasOwnProperty.call(qtyMap, sk)) {
               r.inboundQty = qtyMap[sk];
+              stampUpdateMetadata(r, beforeRow);
               updated += 1;
             }
           });
+          if (updated > 0) {
+            recordAuditEvent(dNow, {
+              module: 'SURAT_JALAN',
+              action: 'PASTE_INBOUND_QTY',
+              entityId: 'paste_' + Date.now().toString(36),
+              entityLabel: updated + ' baris antrean',
+              summary: 'Terapkan Qty Stock Inbound via tempel teks ke ' + updated + ' baris',
+              after: { updated: updated }
+            });
+          }
           writeWarehouseData(appState.W.cur, dNow);
           closeTextModal();
           showToast(updated > 0 ? ('Stock Inbound diterapkan ke ' + updated + ' baris') : 'Tidak ada Barcode/SKU antrean yang cocok', updated > 0 ? 'ok' : 'warn');
@@ -598,7 +650,7 @@ export function renderInbound(root, d, _an) {
     var dNow = curData();
     var currentMatch = getAdminInboundMatches(dNow.masuk || [], dNow.inboundRegister || []);
     var targets = (dNow.masuk || []).filter(function (r) {
-      if (isMasukAncanthoDone(r)) return false;
+      if (!r || isRecordDeleted(r) || isMasukAncanthoDone(r)) return false;
       if (selectedIds) return selectedIds.has(String(r.id));
       return currentMatch(r).matched;
     });
@@ -644,10 +696,10 @@ export function renderInbound(root, d, _an) {
     }).length;
 
     function commit() {
-      var nowD = new Date();
-      var nowStamp = todayISO() + ' ' + String(nowD.getHours()).padStart(2, '0') + ':' + String(nowD.getMinutes()).padStart(2, '0');
+      var nowStamp = formatWibDateTime();
       var nextReg = Array.isArray(dNow.inboundRegister) ? dNow.inboundRegister.slice() : [];
       targets.forEach(function (r) {
+        var beforeTarget = Object.assign({}, r);
         var m = currentMatch(r);
         if (r.inboundQty === null || r.inboundQty === undefined || r.inboundQty === '') {
           r.inboundQty = m.hasInbound ? Number(m.inboundQty) : Number(r.qty || 0);
@@ -655,6 +707,7 @@ export function renderInbound(root, d, _an) {
         r.ancanthoDone = true;
         if (!r.ancanthoBy) r.ancanthoBy = activeAdminDefault;
         r.ancanthoAt = nowStamp;
+        stampUpdateMetadata(r, beforeTarget, { actor: r.ancanthoBy, timestamp: nowStamp });
         nextReg = upsertSuratJalanRegisterEntries(
           nextReg,
           [{ barcode: r.barcode, sku: r.sku, nama: r.nama, exp: r.exp, qty: Number(r.inboundQty || r.qty || 0) }],
@@ -669,7 +722,17 @@ export function renderInbound(root, d, _an) {
         );
       });
       dNow.inboundRegister = nextReg;
-      appState.masukAdminName = targets[0]?.ancanthoBy || activeAdminDefault;
+      var actorUsed = targets[0]?.ancanthoBy || activeAdminDefault;
+      appState.masukAdminName = actorUsed;
+      recordAuditEvent(dNow, {
+        module: 'SURAT_JALAN',
+        action: 'BULK_SUBMIT_SURAT_JALAN',
+        entityId: 'bulk_sj_' + Date.now().toString(36),
+        entityLabel: targets.length + ' baris Surat Jalan',
+        actor: actorUsed,
+        summary: 'Bulk Submit Done ' + targets.length + ' baris Surat Jalan',
+        after: { count: targets.length, ids: targets.map(function (x) { return x.id; }) }
+      });
       writeWarehouseData(appState.W.cur, dNow);
       playBeep(true);
       showToast('Bulk Submit berhasil: ' + targets.length + ' Surat Jalan ditandai Done', 'ok');
@@ -797,6 +860,7 @@ export function renderInbound(root, d, _an) {
     }
 
     function commitAdminSave() {
+      var beforeAdmin = Object.assign({}, target);
       if (!hasMultiRackAuto) target.inboundQty = parsedInb;
       target.ancanthoKet = ketVal;
       target.supplier = supVal;
@@ -812,8 +876,7 @@ export function renderInbound(root, d, _an) {
         if (nextDone) {
           appState.masukAdminName = adminWho;
           target.ancanthoBy = adminWho;
-          var nowD = new Date();
-          target.ancanthoAt = todayISO() + ' ' + String(nowD.getHours()).padStart(2, '0') + ':' + String(nowD.getMinutes()).padStart(2, '0');
+          target.ancanthoAt = formatWibDateTime();
           if (validatedHeaderData) {
             dNow.inboundRegister = upsertSuratJalanRegisterEntries(
               dNow.inboundRegister,
@@ -827,6 +890,19 @@ export function renderInbound(root, d, _an) {
       } else if (dom.byInp && dom.byInp.value.trim()) {
         target.ancanthoBy = dom.byInp.value.trim();
       }
+      stampUpdateMetadata(target, beforeAdmin, { actor: target.ancanthoBy || adminWho });
+      recordAuditEvent(dNow, {
+        module: 'SURAT_JALAN',
+        action: onlyUpdateFields ? 'UPDATE' : (nextDone ? 'SUBMIT_SURAT_JALAN' : 'UNDO_SURAT_JALAN'),
+        entityId: target.id,
+        entityLabel: (poVal || target.sku || '') + ' · ' + (target.nama || ''),
+        actor: target.ancanthoBy || adminWho,
+        summary: onlyUpdateFields
+          ? ('Perbarui data Surat Jalan ' + (poVal || target.nama || target.sku))
+          : (nextDone ? ('Submit Done Surat Jalan ' + (poVal || target.nama || target.sku)) : ('Batalkan Done Surat Jalan ' + (poVal || target.nama || target.sku))),
+        before: beforeAdmin,
+        after: target
+      });
 
       writeWarehouseData(appState.W.cur, dNow);
       if (!onlyUpdateFields) {
@@ -989,20 +1065,23 @@ export function renderInbound(root, d, _an) {
       if (isRegisterTab) {
         openCopyTSV(
           'Salin Register Surat Jalan',
-          ['Tanggal', 'Supplier', 'No. PO / Surat Jalan', 'Plat Nomor Kendaraan', 'Nama Driver', 'Barcode', 'SKU', 'Nama Barang', 'Expired Date', 'Total Qty'],
+          ['Waktu (WIB)', 'Dibuat Oleh', 'Tanggal', 'Supplier', 'No. PO / Surat Jalan', 'Plat Nomor Kendaraan', 'Nama Driver', 'Barcode', 'SKU', 'Nama Barang', 'Expired Date', 'Total Qty', 'Terakhir Diubah (WIB)'],
           filteredRegIndexed.map(function (it) {
             var ib = it.norm;
-            return [ib.tgl, ib.supplier, ib.po_delivery_number || ib.noDoc, ib.vehicle_plate_number, ib.driver_name, ib.barcode, ib.sku, ib.nama, ib.exp, ib.qty];
+            var rawRec = it.raw;
+            return [getRecordTxTimestamp(rawRec), getRecordCreator(rawRec), ib.tgl, ib.supplier, ib.po_delivery_number || ib.noDoc, ib.vehicle_plate_number, ib.driver_name, ib.barcode, ib.sku, ib.nama, ib.exp, ib.qty, getRecordUpdatedTimestamp(rawRec)];
           })
         );
         return;
       }
       openCopyTSV(
         'Salin Antrean Surat Jalan',
-        ['Tanggal', 'Supplier', 'No. PO / Surat Jalan', 'Plat Nomor Kendaraan', 'Nama Driver', 'Barcode', 'SKU', 'Nama Barang', 'Expired Date', 'Total Qty', 'Stockkeeper', 'Lokasi', 'Stock Inbound', 'Status Match', 'Status Ancantho', 'Admin Ancantho', 'Keterangan Admin', 'Waktu Done'],
+        ['Waktu (WIB)', 'Dibuat Oleh', 'Tanggal', 'Supplier', 'No. PO / Surat Jalan', 'Plat Nomor Kendaraan', 'Nama Driver', 'Barcode', 'SKU', 'Nama Barang', 'Expired Date', 'Total Qty', 'Stockkeeper', 'Lokasi', 'Stock Inbound', 'Status Match', 'Status Ancantho', 'Admin Ancantho', 'Keterangan Admin', 'Waktu Done (WIB)', 'Terakhir Diubah (WIB)'],
         rowsAdmin.map(function (r) {
           var im = adminMatch(r);
           return [
+            getRecordTxTimestamp(r),
+            getRecordCreator(r),
             r.tgl,
             r.supplier || im.supplier || '',
             r.po_delivery_number || r.noDoc || im.po_delivery_number || im.noDoc || '',
@@ -1020,7 +1099,8 @@ export function renderInbound(root, d, _an) {
             isMasukAncanthoDone(r) ? 'DONE' : 'MENUNGGU',
             r.ancanthoBy || '',
             r.ancanthoKet || '',
-            r.ancanthoAt || '',
+            r.ancanthoAt ? formatLegacyOrWibTimestamp(r.ancanthoAt) : '',
+            getRecordUpdatedTimestamp(r),
           ];
         })
       );

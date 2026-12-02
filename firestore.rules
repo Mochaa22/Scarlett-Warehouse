@@ -106,6 +106,21 @@ service cloud.firestore {
         get(assignmentPath).data.get('warehouseId', warehouseId) == warehouseId;
     }
 
+    function hasValidOptionalWibMeta(data) {
+      return (!data.keys().hasAny(['tx_at']) || (data.tx_at is string && data.tx_at.size() <= 32))
+        && (!data.keys().hasAny(['created_at_wib']) || (data.created_at_wib is string && data.created_at_wib.size() <= 32))
+        && (!data.keys().hasAny(['created_by']) || (data.created_by is string && data.created_by.size() <= 120))
+        && (!data.keys().hasAny(['updated_at_wib']) || (data.updated_at_wib is string && data.updated_at_wib.size() <= 32))
+        && (!data.keys().hasAny(['updated_by']) || (data.updated_by is string && data.updated_by.size() <= 120))
+        && (!data.keys().hasAny(['deleted_at_wib']) || (data.deleted_at_wib is string && data.deleted_at_wib.size() <= 32))
+        && (!data.keys().hasAny(['deleted_by']) || (data.deleted_by is string && data.deleted_by.size() <= 120));
+    }
+
+    function preservesImmutableWibCreator() {
+      return (!existing().keys().hasAny(['created_at_wib']) || existing().created_at_wib == '' || incoming().get('created_at_wib', '') == existing().created_at_wib)
+        && (!existing().keys().hasAny(['created_by']) || existing().created_by == '' || incoming().get('created_by', '') == existing().created_by);
+    }
+
     // === VALIDATION BLUEPRINTS ===
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'displayName', 'role', 'createdAt', 'updatedAt'])
@@ -170,9 +185,12 @@ service cloud.firestore {
 
     function isValidWarehouse(data, warehouseId) {
       return data.keys().hasAll(['id', 'ownerId', 'kode', 'nama', 'cutoff', 'minStock', 'mode', 'coverDays', 'expMonths', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'ownerId', 'kode', 'nama', 'legacy', 'order', 'cutoff', 'minStock', 'mode', 'coverDays', 'expMonths', 'memberEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'kode', 'nama', 'legacy', 'order', 'cutoff', 'minStock', 'mode', 'coverDays', 'expMonths', 'created_at_wib', 'updated_at_wib', 'updated_by', 'memberEmails', 'createdAt', 'updatedAt'])
         && (!data.keys().hasAny(['legacy']) || data.legacy is bool)
         && (!data.keys().hasAny(['order']) || (data.order is number && data.order >= 0))
+        && (!data.keys().hasAny(['created_at_wib']) || (data.created_at_wib is string && data.created_at_wib.size() <= 32))
+        && (!data.keys().hasAny(['updated_at_wib']) || (data.updated_at_wib is string && data.updated_at_wib.size() <= 32))
+        && (!data.keys().hasAny(['updated_by']) || (data.updated_by is string && data.updated_by.size() <= 120))
         && isValidMemberEmails(data)
         && isValidId(data.id)
         && data.id == warehouseId
@@ -190,7 +208,8 @@ service cloud.firestore {
 
     function isValidCatalogItem(data, warehouseId, itemId) {
       return data.keys().hasAll(['id', 'warehouseId', 'ownerId', 'kind', 'barcode', 'sku', 'nama', 'kategori', 'lok', 'qty', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'kind', 'barcode', 'sku', 'nama', 'kategori', 'lok', 'qty', 'memberEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'kind', 'barcode', 'sku', 'nama', 'kategori', 'lok', 'qty', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'createdAt', 'updatedAt'])
+        && hasValidOptionalWibMeta(data)
         && isValidMemberEmails(data)
         && isValidId(data.id)
         && data.id == itemId
@@ -211,7 +230,8 @@ service cloud.firestore {
 
     function isValidTransaction(data, warehouseId, txId) {
       return data.keys().hasAll(['id', 'warehouseId', 'ownerId', 'txType', 'tgl', 'barcode', 'sku', 'nama', 'lok', 'dari', 'ke', 'qty', 'inboundQty', 'sistem', 'fisik', 'selisih', 'exp', 'batch', 'ket', 'by', 'n', 'ancanthoDone', 'ancanthoBy', 'ancanthoKet', 'ancanthoAt', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'txType', 'tgl', 'barcode', 'sku', 'nama', 'lok', 'dari', 'ke', 'qty', 'inboundQty', 'sistem', 'fisik', 'selisih', 'exp', 'batch', 'ket', 'by', 'n', 'ancanthoDone', 'ancanthoBy', 'ancanthoKet', 'ancanthoAt', 'createdAt', 'updatedAt', 'supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'pairId', 'partnerWhId', 'defectRefId', 'memberEmails'])
+        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'txType', 'tgl', 'barcode', 'sku', 'nama', 'lok', 'dari', 'ke', 'qty', 'inboundQty', 'sistem', 'fisik', 'selisih', 'exp', 'batch', 'ket', 'by', 'n', 'ancanthoDone', 'ancanthoBy', 'ancanthoKet', 'ancanthoAt', 'createdAt', 'updatedAt', 'supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'pairId', 'partnerWhId', 'defectRefId', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails'])
+        && hasValidOptionalWibMeta(data)
         && isValidMemberEmails(data)
         && (!data.keys().hasAny(['supplier']) || (data.supplier is string && data.supplier.size() <= 128))
         && (!data.keys().hasAny(['driver']) || (data.driver is string && data.driver.size() <= 128))
@@ -256,7 +276,8 @@ service cloud.firestore {
 
     function isValidBatch(data, warehouseId, batchId) {
       return data.keys().hasAll(['id', 'warehouseId', 'ownerId', 'masukId', 'tglMasuk', 'lok', 'barcode', 'sku', 'nama', 'batch', 'exp', 'qty', 'status', 'ket', 'by', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'masukId', 'tglMasuk', 'lok', 'barcode', 'sku', 'nama', 'batch', 'exp', 'qty', 'status', 'ket', 'by', 'memberEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'masukId', 'tglMasuk', 'lok', 'barcode', 'sku', 'nama', 'batch', 'exp', 'qty', 'status', 'ket', 'by', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'createdAt', 'updatedAt'])
+        && hasValidOptionalWibMeta(data)
         && isValidMemberEmails(data)
         && isValidId(data.id)
         && data.id == batchId
@@ -281,7 +302,8 @@ service cloud.firestore {
 
     function isValidDefect(data, warehouseId, defectId) {
       return data.keys().hasAll(['id', 'warehouseId', 'ownerId', 'tgl', 'barcode', 'sku', 'nama', 'lok', 'kategori', 'qty', 'ket', 'by', 'status', 'tindakLanjut', 'resolvedAt', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'tgl', 'barcode', 'sku', 'nama', 'lok', 'kategori', 'qty', 'ket', 'by', 'status', 'tindakLanjut', 'resolvedAt', 'sumber', 'batch', 'exp', 'potongStok', 'n', 'outId', 'memberEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'tgl', 'barcode', 'sku', 'nama', 'lok', 'kategori', 'qty', 'ket', 'by', 'status', 'tindakLanjut', 'resolvedAt', 'sumber', 'batch', 'exp', 'potongStok', 'n', 'outId', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'createdAt', 'updatedAt'])
+        && hasValidOptionalWibMeta(data)
         && isValidMemberEmails(data)
         && (!data.keys().hasAny(['sumber']) || (data.sumber is string && data.sumber.size() <= 64))
         && (!data.keys().hasAny(['batch']) || (data.batch is string && data.batch.size() <= 128))
@@ -312,7 +334,8 @@ service cloud.firestore {
 
     function isValidCycleSession(data, warehouseId, sessionId) {
       return data.keys().hasAll(['id', 'warehouseId', 'ownerId', 'tgl', 'picAdmin', 'picField', 'status', 'notes', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'tgl', 'picAdmin', 'picField', 'status', 'notes', 'judul', 'blindCount', 'closedAt', 'createdBy', 'createdAtStr', 'memberEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'tgl', 'picAdmin', 'picField', 'status', 'notes', 'judul', 'blindCount', 'closedAt', 'createdBy', 'createdAtStr', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'createdAt', 'updatedAt'])
+        && hasValidOptionalWibMeta(data)
         && isValidMemberEmails(data)
         && (!data.keys().hasAny(['judul']) || (data.judul is string && data.judul.size() <= 160))
         && (!data.keys().hasAny(['blindCount']) || data.blindCount is bool)
@@ -335,7 +358,8 @@ service cloud.firestore {
 
     function isValidCycleLine(data, warehouseId, sessionId, lineId) {
       return data.keys().hasAll(['id', 'warehouseId', 'sessionId', 'ownerId', 'sku', 'barcode', 'nama', 'lok', 'sysQty', 'prevDiff', 'physQty', 'countedBy', 'countedAt', 'notes', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'warehouseId', 'sessionId', 'ownerId', 'sku', 'barcode', 'nama', 'lok', 'kategori', 'assignedTo', 'sysQty', 'prevDiff', 'physQty', 'countedBy', 'countedAt', 'notes', 'status', 'memberEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'warehouseId', 'sessionId', 'ownerId', 'sku', 'barcode', 'nama', 'lok', 'kategori', 'assignedTo', 'sysQty', 'prevDiff', 'physQty', 'countedBy', 'countedAt', 'notes', 'status', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'createdAt', 'updatedAt'])
+        && hasValidOptionalWibMeta(data)
         && isValidMemberEmails(data)
         && (!data.keys().hasAny(['kategori']) || (data.kategori is string && data.kategori.size() <= 128))
         && (!data.keys().hasAny(['assignedTo']) || (data.assignedTo is string && data.assignedTo.size() <= 120))
@@ -363,7 +387,8 @@ service cloud.firestore {
 
     function isValidInboundEntry(data, warehouseId, entryId) {
       return data.keys().hasAll(['id', 'warehouseId', 'ownerId', 'tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'barcode', 'sku', 'nama', 'exp', 'qty', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'barcode', 'sku', 'nama', 'exp', 'qty', 'memberEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'barcode', 'sku', 'nama', 'exp', 'qty', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'createdAt', 'updatedAt'])
+        && hasValidOptionalWibMeta(data)
         && isValidMemberEmails(data)
         && (!data.keys().hasAny(['po_delivery_number']) || (data.po_delivery_number is string && data.po_delivery_number.size() <= 128))
         && (!data.keys().hasAny(['vehicle_plate_number']) || (data.vehicle_plate_number is string && data.vehicle_plate_number.size() <= 128))
@@ -385,6 +410,30 @@ service cloud.firestore {
         && data.qty is number && data.qty >= 0
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data, warehouseId, logId) {
+      return data.keys().hasAll(['id', 'warehouseId', 'ownerId', 'module', 'action', 'entityId', 'entityLabel', 'summary', 'actor', 'role', 'timestamp_wib', 'timestamp_ms', 'source', 'beforeJson', 'afterJson', 'createdAt'])
+        && data.keys().hasOnly(['id', 'warehouseId', 'ownerId', 'module', 'action', 'entityId', 'entityLabel', 'summary', 'actor', 'role', 'timestamp_wib', 'timestamp_ms', 'source', 'beforeJson', 'afterJson', 'memberEmails', 'createdAt'])
+        && isValidMemberEmails(data)
+        && isValidId(data.id)
+        && data.id == logId
+        && isValidId(data.warehouseId)
+        && data.warehouseId == warehouseId
+        && isValidId(data.ownerId)
+        && data.module is string && data.module.size() <= 120
+        && data.action is string && data.action.size() <= 64
+        && data.entityId is string && data.entityId.size() <= 128
+        && data.entityLabel is string && data.entityLabel.size() <= 256
+        && data.summary is string && data.summary.size() <= 500
+        && data.actor is string && data.actor.size() <= 120
+        && data.role is string && data.role.size() <= 64
+        && data.timestamp_wib is string && data.timestamp_wib.size() <= 32
+        && data.timestamp_ms is number
+        && data.source is string && data.source in ['client', 'server']
+        && data.beforeJson is string && data.beforeJson.size() <= 20000
+        && data.afterJson is string && data.afterJson.size() <= 20000
+        && data.createdAt is timestamp;
     }
 
     // === CONNECTION HEALTH CHECK ===
@@ -534,7 +583,7 @@ service cloud.firestore {
           isAdmin() ||
           (
             existing().ownerId == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['kode', 'nama', 'legacy', 'order', 'cutoff', 'minStock', 'mode', 'coverDays', 'expMonths', 'memberEmails', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['kode', 'nama', 'legacy', 'order', 'cutoff', 'minStock', 'mode', 'coverDays', 'expMonths', 'created_at_wib', 'updated_at_wib', 'updated_by', 'memberEmails', 'updatedAt'])
           )
         );
       allow delete: if isVerified() && allowsAssignedWarehouse(warehouseId) && isValidId(warehouseId) && (existing().ownerId == request.auth.uid || isAdmin());
@@ -559,11 +608,12 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
+          && preservesImmutableWibCreator()
           && (
             isAdmin() ||
             (
               (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId)) &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['barcode', 'sku', 'nama', 'kategori', 'lok', 'qty', 'memberEmails', 'updatedAt'])
+              incoming().diff(existing()).affectedKeys().hasOnly(['barcode', 'sku', 'nama', 'kategori', 'lok', 'qty', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'updatedAt'])
             )
           );
         allow delete: if isVerified() && allowsAssignedWarehouse(warehouseId) && isValidId(warehouseId) && isValidId(itemId) && (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId));
@@ -590,14 +640,15 @@ service cloud.firestore {
           && incoming().txType == existing().txType
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
+          && preservesImmutableWibCreator()
           && (
             isAdmin() ||
             (
               (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId)) &&
               existing().ancanthoDone == false &&
               (
-                incoming().diff(existing()).affectedKeys().hasOnly(['by', 'tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'pairId', 'partnerWhId', 'defectRefId', 'barcode', 'sku', 'nama', 'lok', 'dari', 'ke', 'exp', 'batch', 'qty', 'ket', 'memberEmails', 'updatedAt']) ||
-                incoming().diff(existing()).affectedKeys().hasOnly(['supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'inboundQty', 'ancanthoDone', 'ancanthoBy', 'ancanthoKet', 'ancanthoAt', 'memberEmails', 'updatedAt'])
+                incoming().diff(existing()).affectedKeys().hasOnly(['by', 'tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'pairId', 'partnerWhId', 'defectRefId', 'barcode', 'sku', 'nama', 'lok', 'dari', 'ke', 'exp', 'batch', 'qty', 'ket', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'updatedAt']) ||
+                incoming().diff(existing()).affectedKeys().hasOnly(['supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'inboundQty', 'ancanthoDone', 'ancanthoBy', 'ancanthoKet', 'ancanthoAt', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'updatedAt'])
               )
             )
           );
@@ -624,12 +675,13 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
+          && preservesImmutableWibCreator()
           && (
             isAdmin() ||
             (
               (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId)) &&
               existing().status != 'SELESAI' &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['tglMasuk', 'lok', 'barcode', 'sku', 'nama', 'batch', 'exp', 'qty', 'status', 'ket', 'by', 'memberEmails', 'updatedAt'])
+              incoming().diff(existing()).affectedKeys().hasOnly(['tglMasuk', 'lok', 'barcode', 'sku', 'nama', 'batch', 'exp', 'qty', 'status', 'ket', 'by', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'updatedAt'])
             )
           );
         allow delete: if isVerified() && allowsAssignedWarehouse(warehouseId) && isValidId(warehouseId) && isValidId(batchId) && (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId));
@@ -655,12 +707,13 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
+          && preservesImmutableWibCreator()
           && (
             isAdmin() ||
             (
               (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId)) &&
               existing().status in ['KARANTINA', 'REPACK'] &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'tindakLanjut', 'resolvedAt', 'ket', 'qty', 'sumber', 'batch', 'exp', 'potongStok', 'n', 'outId', 'memberEmails', 'updatedAt'])
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'tindakLanjut', 'resolvedAt', 'ket', 'qty', 'sumber', 'batch', 'exp', 'potongStok', 'n', 'outId', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'updatedAt'])
             )
           );
         allow delete: if isVerified() && allowsAssignedWarehouse(warehouseId) && isValidId(warehouseId) && isValidId(defectId) && (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId));
@@ -686,12 +739,13 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
+          && preservesImmutableWibCreator()
           && (
             isAdmin() ||
             (
               (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId)) &&
               existing().status != 'SELESAI' &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['picAdmin', 'picField', 'status', 'notes', 'judul', 'blindCount', 'closedAt', 'createdBy', 'createdAtStr', 'memberEmails', 'updatedAt'])
+              incoming().diff(existing()).affectedKeys().hasOnly(['picAdmin', 'picField', 'status', 'notes', 'judul', 'blindCount', 'closedAt', 'createdBy', 'createdAtStr', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'updatedAt'])
             )
           );
         allow delete: if isVerified() && allowsAssignedWarehouse(warehouseId) && isValidId(warehouseId) && isValidId(sessionId) && (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId));
@@ -720,12 +774,13 @@ service cloud.firestore {
             && incoming().ownerId == existing().ownerId
             && incoming().createdAt == existing().createdAt
             && incoming().updatedAt == request.time
+            && preservesImmutableWibCreator()
             && (
               isAdmin() ||
               (
                 (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId)) &&
                 !(existing().status in ['VERIFIED', 'TERVERIFIKASI']) &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['physQty', 'countedBy', 'countedAt', 'notes', 'status', 'kategori', 'assignedTo', 'memberEmails', 'updatedAt'])
+                incoming().diff(existing()).affectedKeys().hasOnly(['physQty', 'countedBy', 'countedAt', 'notes', 'status', 'kategori', 'assignedTo', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'updatedAt'])
               )
             );
           allow delete: if isVerified() && allowsAssignedWarehouse(warehouseId) && isValidId(warehouseId) && isValidId(sessionId) && isValidId(lineId) && (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId));
@@ -752,14 +807,29 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
+          && preservesImmutableWibCreator()
           && (
             isAdmin() ||
             (
               (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId)) &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'barcode', 'sku', 'nama', 'exp', 'qty', 'memberEmails', 'updatedAt'])
+              incoming().diff(existing()).affectedKeys().hasOnly(['tgl', 'supplier', 'driver', 'noPlat', 'noDoc', 'po_delivery_number', 'vehicle_plate_number', 'driver_name', 'barcode', 'sku', 'nama', 'exp', 'qty', 'tx_at', 'created_at_wib', 'created_by', 'updated_at_wib', 'updated_by', 'deleted_at_wib', 'deleted_by', 'memberEmails', 'updatedAt'])
             )
           );
         allow delete: if isVerified() && allowsAssignedWarehouse(warehouseId) && isValidId(warehouseId) && isValidId(entryId) && (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId));
+      }
+
+      match /auditLogs/{logId} {
+        allow get: if isVerified() && allowsAssignedWarehouse(warehouseId) && isValidId(warehouseId) && isValidId(logId) && (existing().ownerId == request.auth.uid || isWarehouseTeamOrOwner(warehouseId));
+        allow list: if canListTenantResource();
+        allow create: if isVerified() && allowsAssignedWarehouse(warehouseId)
+          && isValidId(warehouseId)
+          && isValidId(logId)
+          && (isWarehouseOwner(warehouseId) || isWarehouseTeamOrOwner(warehouseId))
+          && isValidAuditLog(incoming(), warehouseId, logId)
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isSuperAdmin() && allowsAssignedWarehouse(warehouseId) && isValidId(warehouseId) && isValidId(logId);
       }
     }
   }

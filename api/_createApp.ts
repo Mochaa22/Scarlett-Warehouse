@@ -1189,6 +1189,308 @@ function csvSafeCell(value: unknown): string {
   return text;
 }
 
+const SERVER_WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
+const SERVER_MAX_AUDIT_LOGS = 1500;
+const SERVER_TX_COLLECTIONS = [
+  { key: 'master', modul: 'Master Barang', idField: 'bc' },
+  { key: 'masuk', modul: 'Barang Masuk', idField: 'id' },
+  { key: 'keluar', modul: 'Barang Keluar', idField: 'id' },
+  { key: 'pindah', modul: 'Pindah Lokasi', idField: 'id' },
+  { key: 'defect', modul: 'Defect & Expire', idField: 'id' },
+  { key: 'batches', modul: 'Batch Expire', idField: 'id' },
+  { key: 'cycleCounts', modul: 'Cycle Count', idField: 'id' },
+  { key: 'inboundRegister', modul: 'Surat Jalan', idField: 'id' },
+] as const;
+
+function pad2Server(n: number): string {
+  return String(Math.floor(Math.abs(n))).padStart(2, '0');
+}
+
+export function formatServerWibDateTime(ms = Date.now()): string {
+  const safeMs = Number.isFinite(ms) ? ms : Date.now();
+  const wib = new Date(safeMs + SERVER_WIB_OFFSET_MS);
+  const dd = pad2Server(wib.getUTCDate());
+  const mm = pad2Server(wib.getUTCMonth() + 1);
+  const yyyy = wib.getUTCFullYear();
+  const hh = pad2Server(wib.getUTCHours());
+  const min = pad2Server(wib.getUTCMinutes());
+  const sec = pad2Server(wib.getUTCSeconds());
+  return `${dd}/${mm}/${yyyy} ${hh}:${min}:${sec}`;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function stripAuditMetaFields(rec: Record<string, unknown>): Record<string, unknown> {
+  const clone: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (
+      k === 'tx_at' ||
+      k === 'created_at' ||
+      k === 'created_by' ||
+      k === 'updated_at' ||
+      k === 'updated_by' ||
+      k === 'deleted_at' ||
+      k === 'deleted_by'
+    ) {
+      continue;
+    }
+    clone[k] = v;
+  }
+  return clone;
+}
+
+function serverRecordKey(rec: Record<string, unknown>, idField: string, idx: number): string {
+  const primary = rec[idField] ?? rec.id ?? rec.bc ?? rec.sku;
+  if (typeof primary === 'string' && primary.trim()) return primary.trim();
+  if (typeof primary === 'number') return String(primary);
+  return `idx_${idx}`;
+}
+
+export function stampServerWarehouseState(
+  currentWarehouses: Record<string, Record<string, unknown>>,
+  incomingWarehouses: Record<string, Record<string, unknown>>,
+  actorEmail: string,
+  nowMs = Date.now()
+): Record<string, Record<string, unknown>> {
+  const wibNow = formatServerWibDateTime(nowMs);
+  const out: Record<string, Record<string, unknown>> = {};
+
+  for (const [wid, rawNextWh] of Object.entries(incomingWarehouses || {})) {
+    const prevWh = isPlainObject(currentWarehouses?.[wid]) ? currentWarehouses[wid] : {};
+    const nextWh: Record<string, unknown> = isPlainObject(rawNextWh) ? { ...rawNextWh } : {};
+    const hasPrevWarehouseData = Object.keys(prevWh).length > 0;
+    const serverLogs: Array<Record<string, unknown>> = [];
+
+    for (const col of SERVER_TX_COLLECTIONS) {
+      const prevArr = Array.isArray(prevWh[col.key]) ? (prevWh[col.key] as unknown[]).filter(isPlainObject) : [];
+      const nextArr = Array.isArray(nextWh[col.key]) ? (nextWh[col.key] as unknown[]).filter(isPlainObject) : null;
+      if (!nextArr) continue;
+
+      const prevMap = new Map<string, Record<string, unknown>>();
+      prevArr.forEach((item, idx) => {
+        prevMap.set(serverRecordKey(item, col.idField, idx), item);
+      });
+
+      const stampedArr = nextArr.map((rawItem, idx) => {
+        const key = serverRecordKey(rawItem, col.idField, idx);
+        const prevItem = prevMap.get(key);
+        const item = { ...rawItem };
+        const actor = prevItem
+          ? (typeof item.updated_by === 'string' && item.updated_by.trim()) || actorEmail
+          : (typeof item.updated_by === 'string' && item.updated_by.trim()) ||
+            (typeof item.created_by === 'string' && item.created_by.trim()) ||
+            actorEmail;
+
+        const label =
+          (typeof item.sku === 'string' && item.sku.trim()) ||
+          (typeof item.nama === 'string' && item.nama.trim()) ||
+          (typeof item.noDoc === 'string' && item.noDoc.trim()) ||
+          key;
+
+        if (!prevItem) {
+          const createdBy =
+            (typeof item.created_by === 'string' && item.created_by.trim()) || actor;
+          const createdAt = hasPrevWarehouseData
+            ? wibNow
+            : (typeof item.created_at === 'string' && item.created_at.trim()) || wibNow;
+          const txAt =
+            (typeof item.tx_at === 'string' && item.tx_at.trim()) || createdAt;
+          item.tx_at = txAt;
+          item.created_at = createdAt;
+          item.created_by = createdBy;
+          item.updated_at = hasPrevWarehouseData
+            ? wibNow
+            : (typeof item.updated_at === 'string' && item.updated_at.trim()) || createdAt;
+          item.updated_by =
+            (typeof item.updated_by === 'string' && item.updated_by.trim()) || createdBy;
+          if (item.deleted_at) {
+            item.deleted_at = wibNow;
+            item.deleted_by =
+              (typeof item.deleted_by === 'string' && item.deleted_by.trim()) || actor;
+          }
+          if (hasPrevWarehouseData) {
+            serverLogs.push({
+              id: `srv_${nowMs}_${Math.random().toString(36).slice(2, 7)}`,
+              warehouseId: wid,
+              module: col.modul,
+              action: 'CREATE',
+              entityId: key,
+              entityLabel: label,
+              summary: `[Server] Menambahkan ${col.modul}: ${label}`,
+              actor: createdBy,
+              role: 'operator',
+              timestamp_wib: wibNow,
+              timestamp_ms: nowMs,
+              source: 'server',
+              before: null,
+              after: { ...item },
+            });
+          }
+          return item;
+        }
+
+        // Existing record: preserve immutable created_at, created_by, tx_at
+        const preservedCreatedAt =
+          (typeof prevItem.created_at === 'string' && prevItem.created_at.trim()) ||
+          (typeof item.created_at === 'string' && item.created_at.trim()) ||
+          wibNow;
+        const preservedCreatedBy =
+          (typeof prevItem.created_by === 'string' && prevItem.created_by.trim()) ||
+          (typeof item.created_by === 'string' && item.created_by.trim()) ||
+          actorEmail;
+        const preservedTxAt =
+          (typeof prevItem.tx_at === 'string' && prevItem.tx_at.trim()) ||
+          (typeof item.tx_at === 'string' && item.tx_at.trim()) ||
+          preservedCreatedAt;
+
+        item.tx_at = preservedTxAt;
+        item.created_at = preservedCreatedAt;
+        item.created_by = preservedCreatedBy;
+
+        const wasDeleted = Boolean(prevItem.deleted_at);
+        const isDeleted = Boolean(item.deleted_at);
+        const payloadChanged =
+          JSON.stringify(stripAuditMetaFields(prevItem)) !== JSON.stringify(stripAuditMetaFields(item));
+
+        if (!wasDeleted && isDeleted) {
+          item.deleted_at = wibNow;
+          item.deleted_by =
+            (typeof item.deleted_by === 'string' && item.deleted_by.trim()) || actor;
+          item.updated_at = wibNow;
+          item.updated_by = actor;
+          serverLogs.push({
+            id: `srv_${nowMs}_${Math.random().toString(36).slice(2, 7)}`,
+            warehouseId: wid,
+            module: col.modul,
+            action: 'SOFT_DELETE',
+            entityId: key,
+            entityLabel: label,
+            summary: `[Server] Menghapus ${col.modul}: ${label}`,
+            actor: item.deleted_by as string,
+            role: 'operator',
+            timestamp_wib: wibNow,
+            timestamp_ms: nowMs,
+            source: 'server',
+            before: { ...prevItem },
+            after: { ...item },
+          });
+        } else if (wasDeleted && !isDeleted) {
+          delete item.deleted_at;
+          delete item.deleted_by;
+          item.updated_at = wibNow;
+          item.updated_by = actor;
+          serverLogs.push({
+            id: `srv_${nowMs}_${Math.random().toString(36).slice(2, 7)}`,
+            warehouseId: wid,
+            module: col.modul,
+            action: 'RESTORE',
+            entityId: key,
+            entityLabel: label,
+            summary: `[Server] Memulihkan ${col.modul}: ${label}`,
+            actor,
+            role: 'operator',
+            timestamp_wib: wibNow,
+            timestamp_ms: nowMs,
+            source: 'server',
+            before: { ...prevItem },
+            after: { ...item },
+          });
+        } else if (payloadChanged) {
+          item.updated_at = wibNow;
+          item.updated_by = actor;
+          if (wasDeleted && isDeleted) {
+            item.deleted_at = prevItem.deleted_at;
+            item.deleted_by = prevItem.deleted_by;
+          }
+          serverLogs.push({
+            id: `srv_${nowMs}_${Math.random().toString(36).slice(2, 7)}`,
+            warehouseId: wid,
+            module: col.modul,
+            action: 'UPDATE',
+            entityId: key,
+            entityLabel: label,
+            summary: `[Server] Memperbarui ${col.modul}: ${label}`,
+            actor,
+            role: 'operator',
+            timestamp_wib: wibNow,
+            timestamp_ms: nowMs,
+            source: 'server',
+            before: { ...prevItem },
+            after: { ...item },
+          });
+        } else {
+          item.updated_at =
+            (typeof prevItem.updated_at === 'string' && prevItem.updated_at.trim()) ||
+            (typeof item.updated_at === 'string' && item.updated_at.trim()) ||
+            preservedCreatedAt;
+          item.updated_by =
+            (typeof prevItem.updated_by === 'string' && prevItem.updated_by.trim()) ||
+            (typeof item.updated_by === 'string' && item.updated_by.trim()) ||
+            preservedCreatedBy;
+          if (wasDeleted && isDeleted) {
+            item.deleted_at = prevItem.deleted_at;
+            item.deleted_by = prevItem.deleted_by;
+          }
+        }
+
+        return item;
+      });
+
+      nextWh[col.key] = stampedArr;
+    }
+
+    // Merge / preserve auditLogs (append-only protection + cap at 1500)
+    const prevLogs = Array.isArray(prevWh.auditLogs)
+      ? (prevWh.auditLogs as unknown[]).filter(isPlainObject)
+      : [];
+    const incomingLogs = Array.isArray(nextWh.auditLogs)
+      ? (nextWh.auditLogs as unknown[]).filter(isPlainObject)
+      : [];
+    const mergedMap = new Map<string, Record<string, unknown>>();
+    const clientCoveredKeys = new Set<string>();
+    const prevLogIds = new Set<string>();
+    for (const lg of prevLogs) {
+      const id = typeof lg.id === 'string' && lg.id.trim() ? lg.id : '';
+      if (id) {
+        mergedMap.set(id, lg);
+        prevLogIds.add(id);
+      }
+    }
+    for (const lg of incomingLogs) {
+      const id = typeof lg.id === 'string' && lg.id.trim() ? lg.id : '';
+      if (!id) continue;
+      mergedMap.set(id, {
+        ...lg,
+        timestamp_wib:
+          (typeof lg.timestamp_wib === 'string' && lg.timestamp_wib.trim()) || wibNow,
+        timestamp_ms:
+          typeof lg.timestamp_ms === 'number' && Number.isFinite(lg.timestamp_ms) ? lg.timestamp_ms : nowMs,
+        actor: (typeof lg.actor === 'string' && lg.actor.trim()) || actorEmail,
+      });
+      if (!prevLogIds.has(id) && typeof lg.entityId === 'string' && typeof lg.module === 'string') {
+        clientCoveredKeys.add(`${lg.module}::${lg.entityId}`);
+      }
+    }
+    for (const lg of serverLogs) {
+      const id = typeof lg.id === 'string' ? lg.id : '';
+      const coverKey = `${String(lg.module || '')}::${String(lg.entityId || '')}`;
+      if (id && !clientCoveredKeys.has(coverKey)) {
+        mergedMap.set(id, lg);
+      }
+    }
+    if (mergedMap.size > 0) {
+      const combined = Array.from(mergedMap.values());
+      nextWh.auditLogs = combined.slice(-SERVER_MAX_AUDIT_LOGS);
+    }
+
+    out[wid] = nextWh;
+  }
+
+  return out;
+}
+
 export function createApp() {
   const app = express();
   app.set('trust proxy', 1);
@@ -1766,12 +2068,19 @@ export function createApp() {
       }
 
       const actorEmail = authState.session?.sub || 'operator';
+      const nowMs = Date.now();
+      const stampedWarehouses = stampServerWarehouseState(
+        currentState.warehouses || {},
+        warehouses,
+        actorEmail,
+        nowMs
+      );
       const nextState: SharedWarehouseState = {
         revision: currentState.revision + 1,
-        updatedAt: Date.now(),
+        updatedAt: nowMs,
         updatedBy: actorEmail,
         warehousesMeta,
-        warehouses,
+        warehouses: stampedWarehouses,
       };
 
       if (!forceOverwrite && hasPostgresConfig()) {
@@ -1795,6 +2104,7 @@ export function createApp() {
         revision: nextState.revision,
         updatedAt: nextState.updatedAt,
         updatedBy: nextState.updatedBy,
+        warehouses: nextState.warehouses,
         storageMode,
       });
     })

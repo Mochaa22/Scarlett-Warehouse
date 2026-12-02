@@ -1,4 +1,15 @@
-import { registerToastHandler } from '../state/store.ts';
+import {
+  formatLegacyOrWibTimestamp,
+  formatWibDate,
+  formatWibTime,
+  getRecordCreator,
+  getRecordTxTimestamp,
+  getRecordUpdatedTimestamp,
+  getRecordUpdater,
+  isRecordDeleted,
+  parseWibDateTimeToMs,
+} from '../core/auditTimestamp.ts';
+import { registerToastHandler, appState, ICONS, THEME_KEY, renderApp, safeGet, safeSet } from '../state/store.ts';
 import { computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku } from '../core/stockEngine.ts';
 import {
   addSupplierToWarehouse,
@@ -10,7 +21,6 @@ import {
   removeSupplierFromWarehouse,
 } from '../core/suratJalan.ts';
 import { curData, writeWarehouseData } from '../core/warehouseRegistry.ts';
-import { ICONS, THEME_KEY, appState, renderApp, safeGet, safeSet } from '../state/store.ts';
 import { esc, fmtNum, normBarcode, normSku } from '../utils/format.ts';
 import { byId } from '../utils/dom.ts';
 
@@ -212,17 +222,65 @@ export function openSkuDetailModal(sku: string, optBarcode?: string) {
   var batches = an.batchRows.filter(function (b) { return normSku(b.sku) === ns; });
   var defects = an.defectRows.filter(function (x) { return normSku(x.sku) === ns; });
 
-  var txs = [];
+  var txs: Array<Record<string, any>> = [];
   (d.masuk || []).forEach(function (r) {
-    if (normSku(r.sku) === ns) txs.push({ tgl: r.tgl, jenis: 'Masuk', cls: 'badge-ok', lok: r.lok, qty: '+' + fmtNum(r.qty), ket: r.ket || '-', by: r.by || '-' });
+    if (isRecordDeleted(r)) return;
+    if (normSku(r.sku) === ns) {
+      txs.push({
+        tgl: r.tgl,
+        txAt: getRecordTxTimestamp(r),
+        updatedAt: getRecordUpdatedTimestamp(r),
+        sortMs: parseWibDateTimeToMs(r.tx_at || r.created_at || r.tgl),
+        jenis: 'Masuk',
+        cls: 'badge-ok',
+        lok: r.lok,
+        qty: '+' + fmtNum(r.qty),
+        ket: r.ket || '-',
+        by: getRecordCreator(r),
+        updBy: getRecordUpdater(r)
+      });
+    }
   });
   (d.keluar || []).forEach(function (r) {
-    if (normSku(r.sku) === ns) txs.push({ tgl: r.tgl, jenis: 'Keluar', cls: 'badge-warn', lok: r.lok, qty: '-' + fmtNum(r.qty), ket: r.ket || '-', by: r.by || '-' });
+    if (isRecordDeleted(r)) return;
+    if (normSku(r.sku) === ns) {
+      txs.push({
+        tgl: r.tgl,
+        txAt: getRecordTxTimestamp(r),
+        updatedAt: getRecordUpdatedTimestamp(r),
+        sortMs: parseWibDateTimeToMs(r.tx_at || r.created_at || r.tgl),
+        jenis: 'Keluar',
+        cls: 'badge-warn',
+        lok: r.lok,
+        qty: '-' + fmtNum(r.qty),
+        ket: r.ket || '-',
+        by: getRecordCreator(r),
+        updBy: getRecordUpdater(r)
+      });
+    }
   });
   (d.pindah || []).forEach(function (r) {
-    if (normSku(r.sku) === ns) txs.push({ tgl: r.tgl, jenis: 'Pindah', cls: 'badge-info', lok: r.dari + ' → ' + r.ke, qty: fmtNum(r.qty), ket: 'Mutasi Rak', by: r.by || '-' });
+    if (isRecordDeleted(r)) return;
+    if (normSku(r.sku) === ns) {
+      txs.push({
+        tgl: r.tgl,
+        txAt: getRecordTxTimestamp(r),
+        updatedAt: getRecordUpdatedTimestamp(r),
+        sortMs: parseWibDateTimeToMs(r.tx_at || r.created_at || r.tgl),
+        jenis: 'Pindah',
+        cls: 'badge-info',
+        lok: r.dari + ' → ' + r.ke,
+        qty: fmtNum(r.qty),
+        ket: 'Mutasi Rak',
+        by: getRecordCreator(r),
+        updBy: getRecordUpdater(r)
+      });
+    }
   });
-  txs.sort(function (a, b) { return String(b.tgl || '').localeCompare(String(a.tgl || '')); });
+  txs.sort(function (a, b) {
+    if (b.sortMs !== a.sortMs) return b.sortMs - a.sortMs;
+    return String(b.tgl || '').localeCompare(String(a.tgl || ''));
+  });
 
   titleEl.textContent = 'Kartu Stok: ' + nama + ' (' + ns + ')';
   var out = '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px">' +
@@ -234,9 +292,9 @@ export function openSkuDetailModal(sku: string, optBarcode?: string) {
   if (batches.length === 0) {
     out += '<p class="muted" style="margin:0 0 14px;font-size:13px">Belum ada catatan batch expire untuk SKU ini.</p>';
   } else {
-    out += '<div class="table-wrap" style="max-height:170px;margin-bottom:14px"><table><thead><tr><th>Lokasi</th><th>Batch</th><th>Tgl Expire</th><th>Status</th><th class="right">Qty</th></tr></thead><tbody>';
+    out += '<div class="table-wrap" style="max-height:170px;margin-bottom:14px"><table><thead><tr><th>Lokasi</th><th>Batch</th><th>Tgl Expire</th><th>Status</th><th class="right">Qty</th><th>Waktu Input (WIB)</th></tr></thead><tbody>';
     batches.forEach(function (b) {
-      out += '<tr><td>' + esc(b.lok || '-') + '</td><td class="mono">' + esc(b.batch || '-') + '</td><td class="num">' + esc(b.exp || '-') + '</td><td><span class="badge ' + b.expInfo.badgeCls + '">' + esc(b.expInfo.label) + '</span></td><td class="right num">' + fmtNum(b.qty) + '</td></tr>';
+      out += '<tr><td>' + esc(b.lok || '-') + '</td><td class="mono">' + esc(b.batch || '-') + '</td><td class="num">' + esc(b.exp || '-') + '</td><td><span class="badge ' + b.expInfo.badgeCls + '">' + esc(b.expInfo.label) + '</span></td><td class="right num">' + fmtNum(b.qty) + '</td><td class="num" style="font-size:12px">' + esc(getRecordTxTimestamp(b)) + '</td></tr>';
     });
     out += '</tbody></table></div>';
   }
@@ -245,9 +303,9 @@ export function openSkuDetailModal(sku: string, optBarcode?: string) {
   if (defects.length === 0) {
     out += '<p class="muted" style="margin:0 0 14px;font-size:13px">Tidak ada riwayat defect untuk produk ini.</p>';
   } else {
-    out += '<div class="table-wrap" style="max-height:160px;margin-bottom:14px"><table><thead><tr><th>Tanggal</th><th>Lokasi</th><th>Kategori</th><th>Status</th><th class="right">Qty</th><th>Keterangan</th></tr></thead><tbody>';
+    out += '<div class="table-wrap" style="max-height:160px;margin-bottom:14px"><table><thead><tr><th>Waktu (WIB)</th><th>Lokasi</th><th>Kategori</th><th>Status</th><th class="right">Qty</th><th>Dibuat Oleh</th><th>Keterangan</th></tr></thead><tbody>';
     defects.slice().reverse().forEach(function (df) {
-      out += '<tr><td class="num">' + esc(df.tgl) + '</td><td>' + esc(df.lok || '-') + '</td><td>' + esc(df.kategori) + '</td><td><span class="badge ' + (df.status === 'KARANTINA' ? 'badge-err' : 'badge-neutral') + '">' + esc(df.status) + '</span></td><td class="right num">' + fmtNum(df.qty) + '</td><td>' + esc(df.ket || '-') + '</td></tr>';
+      out += '<tr><td class="num" style="font-size:12px">' + esc(getRecordTxTimestamp(df)) + '</td><td>' + esc(df.lok || '-') + '</td><td>' + esc(df.kategori) + '</td><td><span class="badge ' + (df.status === 'KARANTINA' ? 'badge-err' : 'badge-neutral') + '">' + esc(df.status) + '</span></td><td class="right num">' + fmtNum(df.qty) + '</td><td>' + esc(getRecordCreator(df)) + '</td><td>' + esc(df.ket || '-') + '</td></tr>';
     });
     out += '</tbody></table></div>';
   }
@@ -256,14 +314,100 @@ export function openSkuDetailModal(sku: string, optBarcode?: string) {
   if (txs.length === 0) {
     out += '<p class="muted" style="margin:0;font-size:13px">Belum ada transaksi pergerakan tercatat.</p>';
   } else {
-    out += '<div class="table-wrap" style="max-height:210px"><table><thead><tr><th>Tanggal</th><th>Jenis</th><th>Lokasi</th><th class="right">Qty</th><th>Keterangan</th><th>Petugas</th></tr></thead><tbody>';
+    out += '<div class="table-wrap" style="max-height:210px"><table><thead><tr><th>Waktu Transaksi (WIB)</th><th>Jenis</th><th>Lokasi</th><th class="right">Qty</th><th>Dibuat Oleh</th><th>Terakhir Diubah</th><th>Keterangan</th></tr></thead><tbody>';
     txs.slice(0, 25).forEach(function (t) {
-      out += '<tr><td class="num">' + esc(t.tgl || '-') + '</td><td><span class="badge ' + t.cls + '">' + esc(t.jenis) + '</span></td><td>' + esc(t.lok) + '</td><td class="right num">' + esc(t.qty) + '</td><td>' + esc(t.ket) + '</td><td>' + esc(t.by) + '</td></tr>';
+      out += '<tr><td class="num" style="font-size:12px;white-space:nowrap">' + esc(t.txAt || t.tgl || '-') + '</td><td><span class="badge ' + t.cls + '">' + esc(t.jenis) + '</span></td><td>' + esc(t.lok) + '</td><td class="right num">' + esc(t.qty) + '</td><td>' + esc(t.by) + '</td><td class="num" style="font-size:12px">' + esc(t.updatedAt) + '</td><td>' + esc(t.ket) + '</td></tr>';
     });
     out += '</tbody></table></div>';
   }
 
   bodyEl.innerHTML = out;
+  byId('detail-modal').classList.add('open');
+}
+
+export function openTransactionDetailModal(
+  record: Record<string, any>,
+  opts?: { title?: string; moduleLabel?: string; extraFields?: Array<{ label: string; value: string; mono?: boolean }> }
+) {
+  resetDetailPrintBtn();
+  var titleEl = byId('detail-modal-title');
+  var bodyEl = byId('detail-modal-body');
+  if (!titleEl || !bodyEl || !record) return;
+
+  var modLabel = (opts && opts.moduleLabel) || 'TRANSAKSI GUDANG';
+  var txFull = getRecordTxTimestamp(record);
+  var rawForSplit = record.tx_at || record.created_at || '';
+  var txDate = rawForSplit ? formatWibDate(rawForSplit) : formatLegacyOrWibTimestamp('', record.tgl || record.tglMasuk || '');
+  var txTime = rawForSplit ? (formatWibTime(rawForSplit) + ' WIB') : '-';
+  var createdAtFull = record.created_at ? formatLegacyOrWibTimestamp(record.created_at, record.tgl || record.tglMasuk || '') : txFull;
+  var createdBy = getRecordCreator(record);
+  var updatedAtFull = getRecordUpdatedTimestamp(record);
+  var updatedBy = getRecordUpdater(record);
+
+  var infoCard = function (label: string, value: string, mono?: boolean) {
+    return '<div class="sj-detail-item">' +
+      '<div class="sj-detail-label">' + esc(label) + '</div>' +
+      '<div class="sj-detail-val' + (mono ? ' mono' : '') + '">' + esc(value || '-') + '</div>' +
+      '</div>';
+  };
+
+  titleEl.textContent = (opts && opts.title) || ('Detail ' + modLabel + ': ' + (record.nama || record.sku || record.lok || record.id || '-'));
+
+  var coreItems: Array<{ label: string; value: string; mono?: boolean }> = [];
+  if (record.id) coreItems.push({ label: 'ID Record', value: String(record.id), mono: true });
+  if (record.tgl || record.tglMasuk) coreItems.push({ label: 'Tanggal Dokumen', value: String(record.tgl || record.tglMasuk), mono: true });
+  if (record.barcode) coreItems.push({ label: 'Barcode', value: String(record.barcode), mono: true });
+  if (record.sku) coreItems.push({ label: 'SKU', value: String(record.sku), mono: true });
+  if (record.nama) coreItems.push({ label: 'Nama Produk', value: String(record.nama) });
+  if (record.kategori) coreItems.push({ label: 'Kategori', value: String(record.kategori) });
+  if (record.lok) coreItems.push({ label: 'Lokasi Rak', value: String(record.lok) });
+  if (record.dari || record.ke) coreItems.push({ label: 'Mutasi Lokasi', value: (record.dari || '-') + ' → ' + (record.ke || '-') });
+  if (record.qty !== undefined && record.qty !== null && record.qty !== '') coreItems.push({ label: 'Qty', value: fmtNum(record.qty) + ' PCS', mono: true });
+  if (record.exp) coreItems.push({ label: 'Expiry Date', value: String(record.exp), mono: true });
+  if (record.batch) coreItems.push({ label: 'Kode Batch', value: String(record.batch), mono: true });
+  if (record.supplier) coreItems.push({ label: 'Supplier', value: String(record.supplier) });
+  if (record.po_delivery_number || record.noDoc) coreItems.push({ label: 'No. PO / Surat Jalan', value: String(record.po_delivery_number || record.noDoc), mono: true });
+  if (record.vehicle_plate_number || record.noPlat) coreItems.push({ label: 'Plat Nomor Kendaraan', value: String(record.vehicle_plate_number || record.noPlat), mono: true });
+  if (record.driver_name || record.driver) coreItems.push({ label: 'Nama Driver', value: String(record.driver_name || record.driver) });
+  if (record.status) coreItems.push({ label: 'Status', value: String(record.status) });
+  if (typeof record.ancanthoDone === 'boolean') {
+    coreItems.push({
+      label: 'Status Ancantho',
+      value: record.ancanthoDone
+        ? ('DONE oleh ' + (record.ancanthoBy || '-') + (record.ancanthoAt ? ' (' + formatLegacyOrWibTimestamp(record.ancanthoAt, record.tgl || '') + ')' : ''))
+        : 'MENUNGGU VERIFIKASI ADMIN'
+    });
+  }
+  if (record.ket || record.ancanthoKet) {
+    coreItems.push({ label: 'Keterangan', value: [record.ket, record.ancanthoKet].filter(Boolean).join(' · ') });
+  }
+  if (opts && Array.isArray(opts.extraFields)) {
+    opts.extraFields.forEach(function (ef) { coreItems.push(ef); });
+  }
+
+  var html = '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px">' +
+    '<span class="badge badge-info">' + esc(modLabel) + '</span>' +
+    (record.deleted_at
+      ? '<span class="badge badge-err">Dihapus (Soft Delete): ' + esc(formatLegacyOrWibTimestamp(record.deleted_at)) + ' oleh ' + esc(record.deleted_by || '-') + '</span>'
+      : '<span class="badge badge-ok">Record Aktif</span>') +
+    '</div>' +
+    '<h4 style="margin:0 0 8px;font-size:13px">Jejak Waktu &amp; Audit Otomatis (WIB / UTC+7)</h4>' +
+    '<div class="sj-detail-grid" style="margin-bottom:14px">' +
+    infoCard('Tanggal Transaksi', txDate, true) +
+    infoCard('Jam Transaksi', txTime, true) +
+    infoCard('Waktu Transaksi Lengkap', txFull, true) +
+    infoCard('Dibuat Oleh (Created By)', createdBy) +
+    infoCard('Waktu Dibuat (Created At)', createdAtFull, true) +
+    infoCard('Terakhir Diubah (Updated At)', updatedAtFull, true) +
+    infoCard('Diubah Oleh (Updated By)', updatedBy) +
+    (record.deleted_at ? infoCard('Dihapus Pada (Deleted At)', formatLegacyOrWibTimestamp(record.deleted_at) + ' oleh ' + (record.deleted_by || '-'), true) : '') +
+    '</div>' +
+    '<h4 style="margin:0 0 8px;font-size:13px">Rincian Data</h4>' +
+    '<div class="sj-detail-grid">' +
+    coreItems.map(function (c) { return infoCard(c.label, c.value, c.mono); }).join('') +
+    '</div>';
+
+  bodyEl.innerHTML = html;
   byId('detail-modal').classList.add('open');
 }
 
@@ -379,13 +523,17 @@ export function openSupplierManagerModal(opts?: {
       (Array.isArray(dNow.suppliers) ? dNow.suppliers : []).map(normalizeSupplierName)
     );
 
+    var supMetaMap = (dNow && dNow.supplierMeta && typeof dNow.supplierMeta === 'object') ? dNow.supplierMeta : {};
     var rowsHtml = allSuppliers.map(function (sup, idx) {
       var isBuiltIn = isDefaultSupplier(sup);
       var isCustom = !isBuiltIn && customSet.has(normalizeSupplierName(sup));
+      var meta = supMetaMap[normalizeSupplierName(sup)] || null;
       return '<tr>' +
         '<td class="num">' + (idx + 1) + '</td>' +
         '<td><strong>' + esc(sup) + '</strong></td>' +
         '<td>' + (isBuiltIn ? '<span class="badge badge-neutral">Bawaan</span>' : (isCustom ? '<span class="badge badge-info">Tambahan</span>' : '<span class="badge badge-neutral">Riwayat</span>')) + '</td>' +
+        '<td class="num" style="font-size:12px">' + esc(meta && meta.created_at ? meta.created_at : '-') + '</td>' +
+        '<td>' + esc(meta && meta.created_by ? meta.created_by : '-') + '</td>' +
         '<td class="right">' +
         (isCustom
           ? '<button type="button" class="btn btn-sm btn-danger" data-modal-del-supplier="' + esc(sup) + '">Hapus</button>'
@@ -406,7 +554,7 @@ export function openSupplierManagerModal(opts?: {
       '<p class="form-hint" style="margin:0">Nama supplier otomatis dirapikan ke huruf besar dan langsung muncul di pilihan Supplier Surat Jalan.</p>' +
       '</form>' +
       '<div class="table-wrap" style="max-height:300px">' +
-      '<table><thead><tr><th style="width:44px">No</th><th>Nama Supplier</th><th>Jenis</th><th class="right">Aksi</th></tr></thead>' +
+      '<table><thead><tr><th style="width:44px">No</th><th>Nama Supplier</th><th>Jenis</th><th>Waktu Dibuat (WIB)</th><th>Dibuat Oleh</th><th class="right">Aksi</th></tr></thead>' +
       '<tbody>' + rowsHtml + '</tbody></table></div>';
 
     var form = byId('form-modal-add-supplier');

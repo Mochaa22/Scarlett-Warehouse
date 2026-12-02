@@ -1,3 +1,4 @@
+import { filterActiveRecords, formatWibDateTime, recordAuditEvent, stampCreateMetadata, syncLiveWibClockElements } from '../core/auditTimestamp.ts';
 import { computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku, validateKeluarItem } from '../core/stockEngine.ts';
 import { curData, getWhMeta, saveRegistry, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { playBeep } from '../services/scannerService.ts';
@@ -51,6 +52,7 @@ export function openBulkTxModal(mode) {
     '</div>' +
     '<div class="form-grid" style="margin-bottom:12px">' +
     '<div class="field"><label for="bulk-def-tgl">Default Tanggal</label><input id="bulk-def-tgl" type="date" class="input" value="' + esc(todayISO()) + '" /></div>' +
+    '<div class="field"><label for="bulk-wib-time">Waktu Pencatatan Otomatis (WIB)</label><input id="bulk-wib-time" type="text" class="input mono ts-live-input" readonly data-live-wib-clock="input" value="' + esc(formatWibDateTime() + ' WIB') + '" /></div>' +
     '<div class="field"><label for="bulk-def-pic">Default PIC Stockkeeper</label><input id="bulk-def-pic" type="text" class="input" value="' + esc(defaultPic) + '" placeholder="Mis. Budi / Rina" /></div>' +
     '<div class="field"><label for="bulk-def-lok">Default Lokasi (opsional)</label><input id="bulk-def-lok" type="text" class="input" list="dl-bulk-lokasi" placeholder="Jika kolom lokasi kosong" autocomplete="off" /></div>' +
     (isMasuk
@@ -66,7 +68,7 @@ export function openBulkTxModal(mode) {
     '</div>' +
     '<div id="bulk-preview-summary" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px"></div>' +
     '<div class="table-wrap" style="max-height:260px"><table><thead><tr>' +
-    '<th>#</th><th>Tanggal</th><th>PIC</th><th>Barcode / SKU</th><th>Nama Produk</th><th>Lokasi</th><th>Expiry Date</th><th class="right">Qty</th><th>Validasi</th>' +
+    '<th>#</th><th>Tanggal &amp; Waktu (WIB)</th><th>PIC</th><th>Barcode / SKU</th><th>Nama Produk</th><th>Lokasi</th><th>Expiry Date</th><th class="right">Qty</th><th>Validasi</th>' +
     '</tr></thead><tbody id="bulk-preview-rows">' +
     '<tr><td colspan="9" class="muted" style="text-align:center;padding:18px">Tempel data atau upload file Excel/CSV untuk melihat pratinjau validasi.</td></tr>' +
     '</tbody></table></div>';
@@ -86,8 +88,9 @@ export function openBulkTxModal(mode) {
     var bc = normBarcode(bcRaw);
     var sku = normSku(skuRaw);
     var nama = String(namaRaw || '').trim();
-    var mf = (bc && (findMasterByBarcode(d.master, bc) || findMasterBySku(d.master, bc))) ||
-             (sku && (findMasterBySku(d.master, sku) || findMasterByBarcode(d.master, sku)));
+    var activeMaster = filterActiveRecords(d.master);
+    var mf = (bc && (findMasterByBarcode(activeMaster, bc) || findMasterBySku(activeMaster, bc))) ||
+             (sku && (findMasterBySku(activeMaster, sku) || findMasterByBarcode(activeMaster, sku)));
     if (mf) {
       if (!bc) bc = normBarcode(mf.barcode);
       if (!sku) sku = normSku(mf.sku);
@@ -302,10 +305,11 @@ export function openBulkTxModal(mode) {
     if (!previewList.length) {
       tbodyEl.innerHTML = '<tr><td colspan="9" class="muted" style="text-align:center;padding:18px">Tidak ada baris data yang dapat dibaca.</td></tr>';
     } else {
+      var nowClockPreview = formatWibDateTime();
       tbodyEl.innerHTML = previewList.slice(0, 150).map(function (r) {
         return '<tr>' +
           '<td class="num">' + r.idx + '</td>' +
-          '<td class="num">' + esc(r.tgl || '-') + '</td>' +
+          '<td class="num ts-cell"><div>' + esc(r.tgl || '-') + '</div><div class="muted mono" style="font-size:11px" data-live-wib-clock="text">' + esc(nowClockPreview + ' WIB') + '</div></td>' +
           '<td>' + esc(r.by || '-') + '</td>' +
           '<td class="mono">' + esc(r.barcode || r.sku || '-') + (r.sku && r.barcode && r.sku !== r.barcode ? ' / ' + esc(r.sku) : '') + '</td>' +
           '<td>' + esc(r.nama || '-') + '</td>' +
@@ -330,7 +334,8 @@ export function openBulkTxModal(mode) {
       showToast('Pustaka Excel (SheetJS) belum termuat.', 'err');
       return;
     }
-    var sampleMaster = (d.master && d.master[0]) || { barcode: '8997236030012', sku: '5000011', nama: 'Scarlett Body Lotion Romansa' };
+    var activeMasterList = filterActiveRecords(d.master);
+    var sampleMaster = (activeMasterList && activeMasterList[0]) || { barcode: '8997236030012', sku: '5000011', nama: 'Scarlett Body Lotion Romansa' };
     var sampleLoc = (d.lokasi && d.lokasi[0]) || 'RAK-A1';
     if (!isMasuk) {
       var activeSample = an.rows.find(function (r) { return r.qty > 0; });
@@ -434,11 +439,12 @@ export function openBulkTxModal(mode) {
     }
     var dNow = curData();
     var latestPic = '';
+    var createdItemsSummary: any[] = [];
     parsedValidRows.forEach(function (item) {
       latestPic = item.by || latestPic;
       var rowId = uid();
       if (isMasuk) {
-        var newMasuk = {
+        var newMasuk = stampCreateMetadata({
           id: rowId,
           tgl: item.tgl,
           barcode: item.barcode,
@@ -456,11 +462,12 @@ export function openBulkTxModal(mode) {
           ancanthoBy: '',
           ancanthoKet: '',
           ancanthoAt: ''
-        };
+        }, { actor: item.by });
         dNow.masuk.push(newMasuk);
         if (item.exp) syncMasukBatchQty(dNow, newMasuk);
+        createdItemsSummary.push({ id: rowId, sku: item.sku, lok: item.lok, qty: item.qty });
       } else {
-        dNow.keluar.push({
+        var newKeluar = stampCreateMetadata({
           id: rowId,
           tgl: item.tgl,
           barcode: item.barcode,
@@ -476,7 +483,9 @@ export function openBulkTxModal(mode) {
           ancanthoBy: '',
           ancanthoKet: '',
           ancanthoAt: ''
-        });
+        }, { actor: item.by });
+        dNow.keluar.push(newKeluar);
+        createdItemsSummary.push({ id: rowId, sku: item.sku, lok: item.lok, qty: item.qty });
       }
     });
 
@@ -486,13 +495,26 @@ export function openBulkTxModal(mode) {
       appState.W.user = latestPic;
       saveRegistry();
     }
+    var bulkNowMs = Date.now();
+    var bulkWibTime = formatWibDateTime(bulkNowMs);
+    recordAuditEvent(dNow, {
+      module: isMasuk ? 'BARANG_MASUK' : 'BARANG_KELUAR',
+      action: 'BULK_IMPORT',
+      entityId: 'bulk_' + bulkNowMs.toString(36),
+      entityLabel: parsedValidRows.length + ' baris',
+      actor: latestPic || undefined,
+      nowMs: bulkNowMs,
+      summary: 'Bulk import ' + parsedValidRows.length + ' baris ' + (isMasuk ? 'Barang Masuk' : 'Barang Keluar'),
+      after: { count: parsedValidRows.length, items: createdItemsSummary.slice(0, 15) }
+    });
     writeWarehouseData(appState.W.cur, dNow);
     playBeep(true);
-    showToast('Berhasil menyimpan ' + parsedValidRows.length + ' baris Bulk ' + (isMasuk ? 'Barang Masuk' : 'Barang Keluar'), 'ok');
+    showToast('Berhasil menyimpan ' + parsedValidRows.length + ' baris Bulk ' + (isMasuk ? 'Barang Masuk' : 'Barang Keluar') + ' (' + bulkWibTime + ' WIB)', 'ok');
     closeBulkTxModal();
     renderApp();
   };
 
   modal.classList.add('open');
+  syncLiveWibClockElements();
   setTimeout(function () { pasteEl.focus(); }, 30);
 }

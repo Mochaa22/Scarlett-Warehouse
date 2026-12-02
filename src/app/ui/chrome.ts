@@ -1,3 +1,4 @@
+import { formatWibDateTime, syncLiveWibClockElements } from '../core/auditTimestamp.ts';
 import { curData, defaultWhData, getWhMeta } from '../core/warehouseRegistry.ts';
 import { ROLE_LABELS, SECONDARY_TABS, appState, renderApp } from '../state/store.ts';
 import { closeMobileDrawer, iconSvg, openMobileDrawer } from './feedback.ts';
@@ -15,8 +16,19 @@ export function renderChrome(analysis?: any) {
     hdrTitleEl.textContent = activeWhName;
     hdrTitleEl.title = activeWhName;
   }
-  document.getElementById('hdr-sub').textContent =
-    ROLE_LABELS[activeRole] + ' · ' + (d.mode === 'all' ? 'ALL STOCK + Baru' : 'Mutasi') + ' · ' + appState.W.user;
+  var hdrSubEl = document.getElementById('hdr-sub');
+  if (hdrSubEl) {
+    hdrSubEl.innerHTML =
+      esc(ROLE_LABELS[activeRole]) +
+      ' · ' +
+      (d.mode === 'all' ? 'ALL STOCK + Baru' : 'Mutasi') +
+      ' · ' +
+      esc(appState.W.user) +
+      ' · <span id="hdr-wib-clock" class="mono hdr-wib-clock">' +
+      esc(formatWibDateTime() + ' WIB') +
+      '</span>';
+  }
+  syncLiveWibClockElements();
 
   var roleBtnLbl = document.getElementById('role-switch-label');
   if (roleBtnLbl) roleBtnLbl.textContent = ROLE_LABELS[activeRole];

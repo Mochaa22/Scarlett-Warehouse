@@ -1,10 +1,23 @@
+import {
+  filterActiveRecords,
+  formatWibDateTime,
+  getCurrentActorName,
+  getRecordCreator,
+  getRecordTxTimestamp,
+  getRecordUpdatedTimestamp,
+  isRecordDeleted,
+  recordAuditEvent,
+  stampCreateMetadata,
+  stampSoftDeleteMetadata,
+  stampUpdateMetadata,
+} from '../core/auditTimestamp.ts';
 import { findMasterByBarcode } from '../core/stockEngine.ts';
 import { curData, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { openCameraScanner, playBeep } from '../services/scannerService.ts';
 import { removeTxSafely } from '../services/transactionService.ts';
 import { parseDelimitedLines } from '../services/xlsxService.ts';
 import { appState, renderApp } from '../state/store.ts';
-import { closeTextModal, confirmDialog, openCopyTSV, openTextModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
+import { closeTextModal, confirmDialog, openCopyTSV, openTextModal, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { classifyExpiry, esc, fmtNum, normBarcode, normLoc, normSku, parseDate, parseExpDate, parseQty, stockKey, todayISO, uid } from '../utils/format.ts';
 import { byId, targetEl } from '../utils/dom.ts';
 
@@ -12,8 +25,9 @@ import { byId, targetEl } from '../utils/dom.ts';
 export function renderDefect(root, d, an) {
   var pre = window.__defectPrefill || null;
   window.__defectPrefill = null;
+  var activeMaster = filterActiveRecords(d.master);
   var locOpts = d.lokasi.map(function (l) { return '<option value="' + esc(l) + '">'; }).join('');
-  var bcOpts = d.master.map(function (m) { return '<option value="' + esc(m.barcode) + '">' + esc(m.sku + ' — ' + m.nama) + '</option>'; }).join('');
+  var bcOpts = activeMaster.map(function (m) { return '<option value="' + esc(m.barcode) + '">' + esc(m.sku + ' — ' + m.nama) + '</option>'; }).join('');
   var defectCats = ['KEMASAN RUSAK', 'BOCOR / REMBES', 'SEGEL RUSAK', 'SALAH LABEL / CETAK', 'KADALUWARSA / EXPIRE', 'RETUR KONSUMEN', 'LAINNYA'];
 
   var allDef = an.defectRows || [];
@@ -86,14 +100,14 @@ export function renderDefect(root, d, an) {
     '</div>' +
     '<button type="button" class="btn" id="copy-defect-btn">Salin ke Sheets</button>' +
     '</div>' +
-    '<div class="table-wrap"><table><thead><tr><th>Tanggal</th><th>Produk</th><th>Lokasi</th><th>Kategori</th><th>Batch / Exp</th><th class="right">Qty</th><th>Status</th><th>Keterangan</th><th class="right">Aksi</th></tr></thead><tbody>';
+    '<div class="table-wrap"><table><thead><tr><th>Waktu (WIB)</th><th>Produk</th><th>Lokasi</th><th>Kategori</th><th>Batch / Exp</th><th class="right">Qty</th><th>Status</th><th>Dibuat Oleh</th><th>Diubah (WIB)</th><th>Keterangan</th><th class="right">Aksi</th></tr></thead><tbody>';
 
   if (rows.length === 0) {
-    html += '<tr><td colspan="9" class="muted" style="text-align:center;padding:24px">Belum ada catatan barang defect pada filter ini.</td></tr>';
+    html += '<tr><td colspan="11" class="muted" style="text-align:center;padding:24px">Belum ada catatan barang defect pada filter ini.</td></tr>';
   } else {
     rows.forEach(function (r) {
       var stCls = r.status === 'KARANTINA' ? 'badge-err' : (r.status === 'REPACK' ? 'badge-ok' : (r.status === 'RETUR SUPPLIER' ? 'badge-warn' : 'badge-neutral'));
-      var actionBtns = '';
+      var actionBtns = '<button type="button" class="btn btn-sm" data-detail-defect="' + esc(r.id) + '">Detail</button> ';
       if ((r.status || 'KARANTINA') === 'KARANTINA') {
         actionBtns += '<button type="button" class="btn btn-sm" data-def-repack="' + esc(r.id) + '" title="Kembalikan ke stok bagus">Repack</button> ';
         actionBtns += '<button type="button" class="btn btn-sm" data-def-status="RETUR SUPPLIER" data-def-id="' + esc(r.id) + '">Retur</button> ';
@@ -102,14 +116,16 @@ export function renderDefect(root, d, an) {
       actionBtns += '<button type="button" class="btn btn-sm btn-danger" data-del-defect="' + esc(r.id) + '">Hapus</button>';
 
       html += '<tr>' +
-        '<td class="num">' + esc(r.tgl || '-') + '</td>' +
+        '<td class="ts-cell">' + esc(getRecordTxTimestamp(r)) + '</td>' +
         '<td><strong>' + esc(r.nama || r.sku) + '</strong><div class="mono muted" style="font-size:11.5px">' + esc(r.sku) + (r.barcode ? ' · ' + esc(r.barcode) : '') + '</div></td>' +
         '<td>' + esc(r.lok || '-') + (r.potongStok ? ' <span class="badge badge-neutral" title="Mengurangi stok bagus">Potong Rak</span>' : '') + '</td>' +
         '<td><span class="badge badge-warn">' + esc(r.kategori || '-') + '</span></td>' +
         '<td class="num">' + esc(r.batch || '-') + (r.exp ? '<div class="muted" style="font-size:11.5px">Exp ' + esc(r.exp) + '</div>' : '') + '</td>' +
         '<td class="right num"><strong>' + fmtNum(r.qty) + '</strong></td>' +
         '<td><span class="badge ' + stCls + '">' + esc(r.status || 'KARANTINA') + '</span></td>' +
-        '<td>' + esc(r.ket || '-') + '<div class="muted" style="font-size:11px">Oleh ' + esc(r.by || '-') + '</div></td>' +
+        '<td>' + esc(getRecordCreator(r)) + '</td>' +
+        '<td class="ts-cell">' + esc(getRecordUpdatedTimestamp(r)) + '</td>' +
+        '<td>' + esc(r.ket || '-') + '</td>' +
         '<td class="right" style="white-space:nowrap">' + actionBtns + '</td>' +
         '</tr>';
     });
@@ -154,7 +170,7 @@ export function renderDefect(root, d, an) {
   function lookupDefBc() {
     var b = normBarcode(bcEl.value);
     if (!b) { updateDefHint(); return null; }
-    var m = findMasterByBarcode(d.master, b);
+    var m = findMasterByBarcode(activeMaster, b);
     if (m) {
       skuEl.value = normSku(m.sku);
       namaEl.value = m.nama || '';
@@ -205,8 +221,9 @@ export function renderDefect(root, d, an) {
     if (!(qty > 0)) { playBeep(false); showToast('Qty harus lebih dari 0', 'warn'); qtyEl.focus(); return; }
 
     var dNow = curData();
+    var activeNowMaster = filterActiveRecords(dNow.master);
     if (!sku && bc) {
-      var mf = findMasterByBarcode(dNow.master, bc);
+      var mf = findMasterByBarcode(activeNowMaster, bc);
       if (mf) { sku = normSku(mf.sku); if (!nama) nama = mf.nama; }
     }
 
@@ -214,10 +231,11 @@ export function renderDefect(root, d, an) {
       var defId = uid();
       var outId = '';
       var dFresh = curData();
+      var actorName = getCurrentActorName(appState.W.user);
       dFresh.defect = dFresh.defect || [];
       if (potongStok) {
         outId = uid();
-        dFresh.keluar.push({
+        var outRec = stampCreateMetadata({
           id: outId,
           tgl: tgl,
           barcode: bc,
@@ -226,20 +244,23 @@ export function renderDefect(root, d, an) {
           lok: lok,
           qty: qty,
           ket: 'DEFECT [' + kat + ']' + (ket ? ' - ' + ket : ''),
-          by: appState.W.user,
+          by: actorName,
           n: 1,
           defectRefId: defId
-        });
+        }, { actor: actorName });
+        dFresh.keluar.push(outRec);
       }
       if (linkedBatchId && Array.isArray(dFresh.batches)) {
         dFresh.batches.forEach(function (b) {
-          if (b.id === linkedBatchId) {
+          if (!isRecordDeleted(b) && b.id === linkedBatchId) {
+            var beforeBatch = Object.assign({}, b);
             b.qty = Math.max(0, Number(b.qty || 0) - qty);
             if (b.qty <= 0) b.status = 'HABIS';
+            stampUpdateMetadata(b, beforeBatch, { actor: actorName });
           }
         });
       }
-      dFresh.defect.push({
+      var newDefect = stampCreateMetadata({
         id: defId,
         tgl: tgl,
         barcode: bc,
@@ -255,8 +276,18 @@ export function renderDefect(root, d, an) {
         exp: exp,
         potongStok: potongStok,
         keluarId: outId,
-        by: appState.W.user,
+        by: actorName,
         n: 1
+      }, { actor: actorName });
+      dFresh.defect.push(newDefect);
+      recordAuditEvent(dFresh, {
+        module: 'DEFECT',
+        action: 'CREATE',
+        entityId: newDefect.id,
+        entityLabel: (nama || sku) + ' @ ' + lok,
+        summary: 'Mencatat defect ' + (nama || sku) + ' (' + fmtNum(qty) + ' PCS, ' + kat + ')',
+        before: null,
+        after: newDefect
       });
       writeWarehouseData(appState.W.cur, dFresh);
       playBeep(true);
@@ -308,8 +339,24 @@ export function renderDefect(root, d, an) {
         '<p style="margin:0">Ubah status catatan defect ini menjadi <strong>' + esc(nextStatus) + '</strong>?</p>',
         function () {
           var dNow = curData();
+          var actorName = getCurrentActorName(appState.W.user);
           (dNow.defect || []).forEach(function (x) {
-            if (x.id === id) x.status = nextStatus;
+            if (!isRecordDeleted(x) && x.id === id) {
+              var beforeSnap = Object.assign({}, x);
+              x.status = nextStatus;
+              x.resolvedAt = formatWibDateTime();
+              x.resolvedBy = actorName;
+              stampUpdateMetadata(x, beforeSnap, { actor: actorName });
+              recordAuditEvent(dNow, {
+                module: 'DEFECT',
+                action: 'UPDATE_STATUS',
+                entityId: x.id,
+                entityLabel: (x.nama || x.sku) + ' (' + nextStatus + ')',
+                summary: 'Mengubah status defect ' + (x.nama || x.sku) + ' menjadi ' + nextStatus,
+                before: beforeSnap,
+                after: x
+              });
+            }
           });
           writeWarehouseData(appState.W.cur, dNow);
           showToast('Status defect diperbarui ke ' + nextStatus, 'ok');
@@ -332,7 +379,8 @@ export function renderDefect(root, d, an) {
         function () {
           var dNow = curData();
           var inId = uid();
-          dNow.masuk.push({
+          var actorName = getCurrentActorName(appState.W.user);
+          var masukRec = stampCreateMetadata({
             id: inId,
             tgl: todayISO(),
             barcode: target.barcode,
@@ -343,13 +391,27 @@ export function renderDefect(root, d, an) {
             batch: target.batch || '',
             exp: target.exp || '',
             ket: 'REPACK DARI DEFECT (' + target.kategori + ')',
-            by: appState.W.user,
+            by: actorName,
             n: 1
-          });
+          }, { actor: actorName });
+          dNow.masuk.push(masukRec);
           (dNow.defect || []).forEach(function (x) {
-            if (x.id === id) {
+            if (!isRecordDeleted(x) && x.id === id) {
+              var beforeSnap = Object.assign({}, x);
               x.status = 'REPACK';
               x.repackMasukId = inId;
+              x.resolvedAt = formatWibDateTime();
+              x.resolvedBy = actorName;
+              stampUpdateMetadata(x, beforeSnap, { actor: actorName });
+              recordAuditEvent(dNow, {
+                module: 'DEFECT',
+                action: 'REPACK',
+                entityId: x.id,
+                entityLabel: (x.nama || x.sku) + ' -> ' + dstLok,
+                summary: 'Repack defect ' + (x.nama || x.sku) + ' (+' + fmtNum(target.qty) + ' PCS) ke ' + dstLok,
+                before: beforeSnap,
+                after: x
+              });
             }
           });
           writeWarehouseData(appState.W.cur, dNow);
@@ -361,6 +423,23 @@ export function renderDefect(root, d, an) {
     });
   });
 
+  root.querySelectorAll('[data-detail-defect]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var id = b.getAttribute('data-detail-defect');
+      var target = allDef.find(function (x) { return x.id === id; });
+      if (!target) return;
+      openTransactionDetailModal(target, {
+        title: 'Detail Barang Defect: ' + (target.nama || target.sku || id),
+        moduleLabel: 'BARANG DEFECT',
+        extraFields: [
+          { label: 'Kategori Kerusakan', value: String(target.kategori || '-') },
+          { label: 'Sumber', value: String(target.sumber || '-') },
+          { label: 'Resolved At (WIB)', value: target.resolvedAt ? String(target.resolvedAt) : '-', mono: true }
+        ]
+      });
+    });
+  });
+
   root.querySelectorAll('[data-del-defect]').forEach(function (b) {
     b.addEventListener('click', function () {
       removeTxSafely('defect', b.getAttribute('data-del-defect'));
@@ -368,8 +447,8 @@ export function renderDefect(root, d, an) {
   });
 
   byId('copy-defect-btn').addEventListener('click', function () {
-    openCopyTSV('Salin Daftar Barang Defect', ['Tanggal', 'Barcode', 'SKU', 'Nama Produk', 'Lokasi', 'Kategori', 'Batch', 'Expire', 'Qty', 'Status', 'Sumber', 'Keterangan', 'Petugas'], rows.map(function (r) {
-      return [r.tgl, r.barcode, r.sku, r.nama, r.lok, r.kategori, r.batch || '', r.exp || '', r.qty, r.status, r.sumber, r.ket, r.by];
+    openCopyTSV('Salin Daftar Barang Defect', ['Waktu (WIB)', 'Tanggal', 'Barcode', 'SKU', 'Nama Produk', 'Lokasi', 'Kategori', 'Batch', 'Expire', 'Qty', 'Status', 'Sumber', 'Keterangan', 'Dibuat Oleh', 'Terakhir Diubah (WIB)'], rows.map(function (r) {
+      return [getRecordTxTimestamp(r), r.tgl, r.barcode, r.sku, r.nama, r.lok, r.kategori, r.batch || '', r.exp || '', r.qty, r.status, r.sumber, r.ket, getRecordCreator(r), getRecordUpdatedTimestamp(r)];
     }));
   });
 }
@@ -377,8 +456,9 @@ export function renderDefect(root, d, an) {
 // === HALAMAN 3B: MONITOR EXPIRE (< 7 BULAN OTOMATIS TERDETEKSI) ===
 export function renderExpire(root, d, an) {
   var expMonths = Number(d.expMonths || 7);
+  var activeMaster = filterActiveRecords(d.master);
   var locOpts = d.lokasi.map(function (l) { return '<option value="' + esc(l) + '">'; }).join('');
-  var bcOpts = d.master.map(function (m) { return '<option value="' + esc(m.barcode) + '">' + esc(m.sku + ' — ' + m.nama) + '</option>'; }).join('');
+  var bcOpts = activeMaster.map(function (m) { return '<option value="' + esc(m.barcode) + '">' + esc(m.sku + ' — ' + m.nama) + '</option>'; }).join('');
 
   var critOnly = an.expSoonList.filter(function (b) { return b.expInfo.status === 'crit'; });
   var warnOnly = an.expSoonList.filter(function (b) { return b.expInfo.status === 'warn'; });
@@ -437,10 +517,10 @@ export function renderExpire(root, d, an) {
     '</div>' +
     '<button type="button" class="btn" id="copy-exp-btn">Salin ke Sheets</button>' +
     '</div>' +
-    '<div class="table-wrap"><table><thead><tr><th>Tgl Expire</th><th>Status Deteksi</th><th>Lokasi</th><th>Batch</th><th>Produk</th><th class="right">Qty</th><th class="right">Tindakan Cepat</th></tr></thead><tbody>';
+    '<div class="table-wrap"><table><thead><tr><th>Tgl Expire</th><th>Status Deteksi</th><th>Lokasi</th><th>Batch</th><th>Produk</th><th class="right">Qty</th><th>Waktu Input (WIB)</th><th>Dibuat Oleh</th><th class="right">Tindakan Cepat</th></tr></thead><tbody>';
 
   if (rows.length === 0) {
-    html += '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px">Tidak ada batch pada filter ini.</td></tr>';
+    html += '<tr><td colspan="9" class="muted" style="text-align:center;padding:24px">Tidak ada batch pada filter ini.</td></tr>';
   } else {
     rows.forEach(function (b) {
       html += '<tr>' +
@@ -450,7 +530,10 @@ export function renderExpire(root, d, an) {
         '<td class="mono">' + esc(b.batch || '-') + '</td>' +
         '<td><strong>' + esc(b.nama || b.sku) + '</strong><div class="mono muted" style="font-size:11.5px">' + esc(b.sku) + (b.barcode ? ' · ' + esc(b.barcode) : '') + '</div></td>' +
         '<td class="right num"><strong>' + fmtNum(b.qty) + '</strong></td>' +
+        '<td class="ts-cell">' + esc(getRecordTxTimestamp(b)) + '</td>' +
+        '<td>' + esc(getRecordCreator(b)) + '</td>' +
         '<td class="right" style="white-space:nowrap">' +
+        '<button type="button" class="btn btn-sm" data-detail-exp="' + esc(b.id) + '">Detail</button> ' +
         '<button type="button" class="btn btn-sm" data-exp-out="' + esc(b.id) + '" title="Keluarkan batch ini lewat Barang Keluar">Keluarkan</button> ' +
         '<button type="button" class="btn btn-sm" data-exp-def="' + esc(b.id) + '" title="Pindahkan ke Barang Defect">Ke Defect</button> ' +
         '<button type="button" class="btn btn-sm" data-exp-done="' + esc(b.id) + '" title="Tandai batch sudah habis">Habis</button> ' +
@@ -488,7 +571,7 @@ export function renderExpire(root, d, an) {
   function lookupExpBc() {
     var b = normBarcode(bcEl.value);
     if (!b) return null;
-    var m = findMasterByBarcode(d.master, b);
+    var m = findMasterByBarcode(activeMaster, b);
     if (m) {
       skuEl.value = normSku(m.sku);
       namaEl.value = m.nama || '';
@@ -530,12 +613,14 @@ export function renderExpire(root, d, an) {
     if (!(qty > 0)) { playBeep(false); showToast('Qty harus lebih dari 0', 'warn'); qtyEl.focus(); return; }
 
     var dNow = curData();
+    var activeNowM = filterActiveRecords(dNow.master);
     if (!sku && bc) {
-      var mf = findMasterByBarcode(dNow.master, bc);
+      var mf = findMasterByBarcode(activeNowM, bc);
       if (mf) { sku = normSku(mf.sku); if (!nama) nama = mf.nama; }
     }
     dNow.batches = dNow.batches || [];
-    dNow.batches.push({
+    var actorName = getCurrentActorName(appState.W.user);
+    var newBatch = stampCreateMetadata({
       id: uid(),
       tglMasuk: todayISO(),
       lok: lok,
@@ -547,7 +632,17 @@ export function renderExpire(root, d, an) {
       qty: qty,
       status: 'AKTIF',
       ket: ket,
-      by: appState.W.user
+      by: actorName
+    }, { actor: actorName });
+    dNow.batches.push(newBatch);
+    recordAuditEvent(dNow, {
+      module: 'BATCH_EXPIRE',
+      action: 'CREATE',
+      entityId: newBatch.id,
+      entityLabel: (nama || sku) + ' (Exp ' + exp + ')',
+      summary: 'Menambah batch expire ' + (nama || sku) + ' Exp ' + exp + ' (' + fmtNum(qty) + ' PCS)',
+      before: null,
+      after: newBatch
     });
     writeWarehouseData(appState.W.cur, dNow);
     var info = classifyExpiry(exp, expMonths);
@@ -571,8 +666,10 @@ export function renderExpire(root, d, an) {
       onAction: function () {
         var lines = parseDelimitedLines(byId('text-modal-area').value);
         var dNow = curData();
+        var activeNowM = filterActiveRecords(dNow.master);
         dNow.batches = dNow.batches || [];
         var added = 0;
+        var actorName = getCurrentActorName(appState.W.user);
         lines.forEach(function (cols) {
           var lok = normLoc(cols[0]);
           var bc = normBarcode(cols[1]);
@@ -582,11 +679,11 @@ export function renderExpire(root, d, an) {
           var exp = parseExpDate(cols[5]);
           var qty = parseQty(cols[6]);
           if (!sku && bc) {
-            var mf = findMasterByBarcode(dNow.master, bc);
+            var mf = findMasterByBarcode(activeNowM, bc);
             if (mf) { sku = normSku(mf.sku); if (!nama) nama = mf.nama; }
           }
           if ((sku || bc) && exp) {
-            dNow.batches.push({
+            dNow.batches.push(stampCreateMetadata({
               id: uid(),
               tglMasuk: todayISO(),
               lok: lok,
@@ -598,12 +695,21 @@ export function renderExpire(root, d, an) {
               qty: qty > 0 ? qty : 1,
               status: 'AKTIF',
               ket: 'Tempel Massal',
-              by: appState.W.user
-            });
+              by: actorName
+            }, { actor: actorName }));
             added++;
           }
         });
         if (added === 0) { showToast('Tidak ada baris valid (pastikan Tgl Expire terbaca)', 'warn'); return; }
+        recordAuditEvent(dNow, {
+          module: 'BATCH_EXPIRE',
+          action: 'BULK_IMPORT',
+          entityId: 'bulk_batch_' + Date.now(),
+          entityLabel: added + ' Batch Expire',
+          summary: 'Menambahkan massal ' + added + ' batch expire via Tempel Sheets',
+          before: null,
+          after: { count: added }
+        });
         writeWarehouseData(appState.W.cur, dNow);
         closeTextModal();
         showToast(added + ' batch expire ditambahkan', 'ok');
@@ -669,6 +775,21 @@ export function renderExpire(root, d, an) {
     });
   });
 
+  root.querySelectorAll('[data-detail-exp]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var id = b.getAttribute('data-detail-exp');
+      var item = an.batchRows.find(function (x) { return x.id === id; });
+      if (!item) return;
+      openTransactionDetailModal(item, {
+        title: 'Detail Batch Expire: ' + (item.nama || item.sku || id),
+        moduleLabel: 'MONITOR EXPIRE',
+        extraFields: [
+          { label: 'Status Expire', value: item.expInfo ? item.expInfo.label : '-' }
+        ]
+      });
+    });
+  });
+
   root.querySelectorAll('[data-exp-done]').forEach(function (b) {
     b.addEventListener('click', function () {
       var id = b.getAttribute('data-exp-done');
@@ -677,7 +798,25 @@ export function renderExpire(root, d, an) {
         '<p style="margin:0">Batch ini akan ditandai habis dan dihapus dari daftar peringatan expire aktif. Lanjutkan?</p>',
         function () {
           var dNow = curData();
-          (dNow.batches || []).forEach(function (x) { if (x.id === id) x.status = 'HABIS'; });
+          var actorName = getCurrentActorName(appState.W.user);
+          (dNow.batches || []).forEach(function (x) {
+            if (!isRecordDeleted(x) && x.id === id) {
+              var beforeSnap = Object.assign({}, x);
+              x.status = 'HABIS';
+              x.resolvedAt = formatWibDateTime();
+              x.resolvedBy = actorName;
+              stampUpdateMetadata(x, beforeSnap, { actor: actorName });
+              recordAuditEvent(dNow, {
+                module: 'BATCH_EXPIRE',
+                action: 'MARK_HABIS',
+                entityId: x.id,
+                entityLabel: (x.nama || x.sku) + ' (Exp ' + x.exp + ')',
+                summary: 'Menandai batch expire ' + (x.nama || x.sku) + ' Exp ' + x.exp + ' habis',
+                before: beforeSnap,
+                after: x
+              });
+            }
+          });
           writeWarehouseData(appState.W.cur, dNow);
           showToast('Batch ditandai habis', 'ok');
           renderApp();
@@ -692,12 +831,25 @@ export function renderExpire(root, d, an) {
       var id = b.getAttribute('data-exp-del');
       confirmDialog(
         'Hapus Catatan Batch',
-        '<p style="margin:0">Yakin ingin menghapus catatan batch expire ini?</p>',
+        '<p style="margin:0">Yakin ingin menghapus catatan batch expire ini? Catatan tetap tercatat di Riwayat Aktivitas dan dapat dipulihkan.</p>',
         function () {
           var dNow = curData();
-          dNow.batches = (dNow.batches || []).filter(function (x) { return x.id !== id; });
+          var target = (dNow.batches || []).find(function (x) { return x.id === id && !isRecordDeleted(x); });
+          if (target) {
+            var beforeSnap = Object.assign({}, target);
+            stampSoftDeleteMetadata(target);
+            recordAuditEvent(dNow, {
+              module: 'BATCH_EXPIRE',
+              action: 'SOFT_DELETE',
+              entityId: target.id,
+              entityLabel: (target.nama || target.sku) + ' (Exp ' + target.exp + ')',
+              summary: 'Menghapus catatan batch expire ' + (target.nama || target.sku),
+              before: beforeSnap,
+              after: target
+            });
+          }
           writeWarehouseData(appState.W.cur, dNow);
-          showToast('Catatan batch dihapus', 'ok');
+          showToast('Catatan batch dihapus (soft delete)', 'ok');
           renderApp();
         },
         true
@@ -706,8 +858,8 @@ export function renderExpire(root, d, an) {
   });
 
   byId('copy-exp-btn').addEventListener('click', function () {
-    openCopyTSV('Salin Monitor Expire', ['Tgl Expire', 'Status', 'Lokasi', 'Batch', 'Barcode', 'SKU', 'Nama Produk', 'Qty', 'Catatan'], rows.map(function (b) {
-      return [b.exp, b.expInfo.label, b.lok, b.batch || '', b.barcode, b.sku, b.nama, b.qty, b.ket || ''];
+    openCopyTSV('Salin Monitor Expire', ['Waktu Input (WIB)', 'Tgl Expire', 'Status', 'Lokasi', 'Batch', 'Barcode', 'SKU', 'Nama Produk', 'Qty', 'Dibuat Oleh', 'Terakhir Diubah (WIB)', 'Catatan'], rows.map(function (b) {
+      return [getRecordTxTimestamp(b), b.exp, b.expInfo.label, b.lok, b.batch || '', b.barcode, b.sku, b.nama, b.qty, getRecordCreator(b), getRecordUpdatedTimestamp(b), b.ket || ''];
     }));
   });
 }

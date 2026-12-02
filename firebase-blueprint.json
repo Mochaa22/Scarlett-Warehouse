@@ -84,6 +84,9 @@
         "mode": { "type": "string", "enum": ["mutasi", "all"] },
         "coverDays": { "type": "number" },
         "expMonths": { "type": "number" },
+        "created_at_wib": { "type": "string", "maxLength": 32 },
+        "updated_at_wib": { "type": "string", "maxLength": 32 },
+        "updated_by": { "type": "string", "maxLength": 120 },
         "memberEmails": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -92,7 +95,7 @@
     },
     "CatalogItem": {
       "title": "CatalogItem",
-      "description": "Warehouse master SKU, location, opening balance, or all-stock entry.",
+      "description": "Warehouse master SKU, location, supplier, opening balance, or all-stock entry.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -105,6 +108,13 @@
         "kategori": { "type": "string", "maxLength": 128 },
         "lok": { "type": "string", "maxLength": 128 },
         "qty": { "type": "number" },
+        "tx_at": { "type": "string", "maxLength": 32 },
+        "created_at_wib": { "type": "string", "maxLength": 32 },
+        "created_by": { "type": "string", "maxLength": 120 },
+        "updated_at_wib": { "type": "string", "maxLength": 32 },
+        "updated_by": { "type": "string", "maxLength": 120 },
+        "deleted_at_wib": { "type": "string", "maxLength": 32 },
+        "deleted_by": { "type": "string", "maxLength": 120 },
         "memberEmails": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -151,6 +161,13 @@
         "pairId": { "type": "string", "maxLength": 128 },
         "partnerWhId": { "type": "string", "maxLength": 128 },
         "defectRefId": { "type": "string", "maxLength": 128 },
+        "tx_at": { "type": "string", "maxLength": 32 },
+        "created_at_wib": { "type": "string", "maxLength": 32 },
+        "created_by": { "type": "string", "maxLength": 120 },
+        "updated_at_wib": { "type": "string", "maxLength": 32 },
+        "updated_by": { "type": "string", "maxLength": 120 },
+        "deleted_at_wib": { "type": "string", "maxLength": 32 },
+        "deleted_by": { "type": "string", "maxLength": 120 },
         "memberEmails": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -177,6 +194,13 @@
         "status": { "type": "string", "enum": ["AKTIF", "KARANTINA", "SELESAI", "HABIS"] },
         "ket": { "type": "string", "maxLength": 500 },
         "by": { "type": "string", "maxLength": 120 },
+        "tx_at": { "type": "string", "maxLength": 32 },
+        "created_at_wib": { "type": "string", "maxLength": 32 },
+        "created_by": { "type": "string", "maxLength": 120 },
+        "updated_at_wib": { "type": "string", "maxLength": 32 },
+        "updated_by": { "type": "string", "maxLength": 120 },
+        "deleted_at_wib": { "type": "string", "maxLength": 32 },
+        "deleted_by": { "type": "string", "maxLength": 120 },
         "memberEmails": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -209,6 +233,13 @@
         "potongStok": { "type": "boolean" },
         "n": { "type": "number" },
         "outId": { "type": "string", "maxLength": 128 },
+        "tx_at": { "type": "string", "maxLength": 32 },
+        "created_at_wib": { "type": "string", "maxLength": 32 },
+        "created_by": { "type": "string", "maxLength": 120 },
+        "updated_at_wib": { "type": "string", "maxLength": 32 },
+        "updated_by": { "type": "string", "maxLength": 120 },
+        "deleted_at_wib": { "type": "string", "maxLength": 32 },
+        "deleted_by": { "type": "string", "maxLength": 120 },
         "memberEmails": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -233,6 +264,13 @@
         "closedAt": { "type": "string", "maxLength": 32 },
         "createdBy": { "type": "string", "maxLength": 120 },
         "createdAtStr": { "type": "string", "maxLength": 64 },
+        "tx_at": { "type": "string", "maxLength": 32 },
+        "created_at_wib": { "type": "string", "maxLength": 32 },
+        "created_by": { "type": "string", "maxLength": 120 },
+        "updated_at_wib": { "type": "string", "maxLength": 32 },
+        "updated_by": { "type": "string", "maxLength": 120 },
+        "deleted_at_wib": { "type": "string", "maxLength": 32 },
+        "deleted_by": { "type": "string", "maxLength": 120 },
         "memberEmails": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -261,6 +299,13 @@
         "countedAt": { "type": "string", "maxLength": 32 },
         "notes": { "type": "string", "maxLength": 500 },
         "status": { "type": "string", "enum": ["PENDING", "COUNTED", "VERIFIED", "MENUNGGU", "TERHITUNG", "TERVERIFIKASI"] },
+        "tx_at": { "type": "string", "maxLength": 32 },
+        "created_at_wib": { "type": "string", "maxLength": 32 },
+        "created_by": { "type": "string", "maxLength": 120 },
+        "updated_at_wib": { "type": "string", "maxLength": 32 },
+        "updated_by": { "type": "string", "maxLength": 120 },
+        "deleted_at_wib": { "type": "string", "maxLength": 32 },
+        "deleted_by": { "type": "string", "maxLength": 120 },
         "memberEmails": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -288,11 +333,43 @@
         "nama": { "type": "string", "maxLength": 256 },
         "exp": { "type": "string", "maxLength": 32 },
         "qty": { "type": "number" },
+        "tx_at": { "type": "string", "maxLength": 32 },
+        "created_at_wib": { "type": "string", "maxLength": 32 },
+        "created_by": { "type": "string", "maxLength": 120 },
+        "updated_at_wib": { "type": "string", "maxLength": 32 },
+        "updated_by": { "type": "string", "maxLength": 120 },
+        "deleted_at_wib": { "type": "string", "maxLength": 32 },
+        "deleted_by": { "type": "string", "maxLength": 120 },
         "memberEmails": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "warehouseId", "ownerId", "tgl", "supplier", "driver", "noPlat", "noDoc", "barcode", "sku", "nama", "exp", "qty", "createdAt", "updatedAt"]
+    },
+    "AuditLogEntry": {
+      "title": "AuditLogEntry",
+      "description": "Immutable activity audit trail record with WIB timestamp and before/after snapshots.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "warehouseId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "module": { "type": "string", "maxLength": 120 },
+        "action": { "type": "string", "maxLength": 64 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "entityLabel": { "type": "string", "maxLength": 256 },
+        "summary": { "type": "string", "maxLength": 500 },
+        "actor": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "maxLength": 64 },
+        "timestamp_wib": { "type": "string", "maxLength": 32 },
+        "timestamp_ms": { "type": "number" },
+        "source": { "type": "string", "enum": ["client", "server"] },
+        "beforeJson": { "type": "string", "maxLength": 20000 },
+        "afterJson": { "type": "string", "maxLength": 20000 },
+        "memberEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "warehouseId", "ownerId", "module", "action", "entityId", "entityLabel", "summary", "actor", "role", "timestamp_wib", "timestamp_ms", "source", "beforeJson", "afterJson", "createdAt"]
     }
   },
   "firestore": {
@@ -322,7 +399,7 @@
     },
     "/warehouses/{warehouseId}/catalog/{itemId}": {
       "schema": { "$ref": "#/entities/CatalogItem" },
-      "description": "Master SKU, locations, opening stock, and all-stock items for a warehouse."
+      "description": "Master SKU, locations, suppliers, opening stock, and all-stock items for a warehouse."
     },
     "/warehouses/{warehouseId}/transactions/{txId}": {
       "schema": { "$ref": "#/entities/WarehouseTransaction" },
@@ -347,6 +424,10 @@
     "/warehouses/{warehouseId}/inboundRegister/{entryId}": {
       "schema": { "$ref": "#/entities/InboundRegisterEntry" },
       "description": "Surat Jalan inbound delivery note register for a warehouse."
+    },
+    "/warehouses/{warehouseId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogEntry" },
+      "description": "Immutable audit trail logs with WIB timestamps and before/after diffs for a warehouse."
     }
   }
 }

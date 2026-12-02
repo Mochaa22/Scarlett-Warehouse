@@ -12,8 +12,8 @@ export function esc(s) {
 }
 
 export function todayISO() {
-  var d = new Date();
-  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  var d = new Date(Date.now() + 7 * 3600 * 1000);
+  return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0');
 }
 
 export function addDaysISO(baseIso, delta) {
@@ -49,8 +49,8 @@ export function formatSisaWaktu(daysLeft) {
 }
 
 export function defaultCutoffISO() {
-  var d = new Date();
-  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-01';
+  var d = new Date(Date.now() + 7 * 3600 * 1000);
+  return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-01';
 }
 
 export function fmtNum(n) {
@@ -257,7 +257,7 @@ export function buildMasterLookups(master) {
   var bySku = Object.create(null);
   var byBc = Object.create(null);
   (master || []).forEach(function (m) {
-    if (!m) return;
+    if (!m || m.deleted_at) return;
     var bc = normBarcode(m.barcode);
     var sku = normSku(m.sku);
     if (bc && !byBc[bc]) byBc[bc] = m;

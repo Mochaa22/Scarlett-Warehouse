@@ -1,9 +1,10 @@
+import { filterActiveRecords, formatWibDateTime, getRecordCreator, getRecordTxTimestamp, getRecordUpdatedTimestamp, isRecordDeleted, parseWibDateTimeToMs, recordAuditEvent, stampCreateMetadata } from '../core/auditTimestamp.ts';
 import { buildFefoLocationSuggestions, computeStockForMode, findMasterByBarcode, findMasterBySku } from '../core/stockEngine.ts';
 import { curData, getWhMeta, readWarehouseData, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { openCameraScanner, playBeep } from '../services/scannerService.ts';
 import { buildPindahWhatsappSlip, openWhatsappSlipModal, removeTxSafely } from '../services/transactionService.ts';
 import { appState, renderApp } from '../state/store.ts';
-import { iconSvg, openCopyTSV, pageHeaderHtml, showToast } from '../ui/feedback.ts';
+import { iconSvg, openCopyTSV, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
 import { esc, fmtNum, normBarcode, normLoc, normSku, parseDate, parseExpDate, parseQty, stockKey, todayISO, uid } from '../utils/format.ts';
 import { byId, targetEl } from '../utils/dom.ts';
@@ -42,6 +43,7 @@ export function renderTransfer(root, d, an) {
   html += '<div class="card"><div class="card-header"><h2 class="card-title">Form Transfer Antar-Gudang</h2></div>' +
     '<form id="form-transfer" class="form-grid">' +
     '<div class="field"><label for="tr-tgl">Tanggal</label><input id="tr-tgl" type="date" class="input" value="' + todayISO() + '" required /></div>' +
+    '<div class="field"><label for="tr-wib-time">Waktu Transfer Otomatis (WIB)</label><input id="tr-wib-time" type="text" class="input mono ts-live-input" readonly data-live-wib-clock="input" value="' + esc(formatWibDateTime() + ' WIB') + '" /></div>' +
     '<div class="field"><label for="tr-dst-wh">Gudang Tujuan</label><select id="tr-dst-wh" class="input">' +
     others.map(function (w) {
       var sel = pre && pre.dstWhId === w.id ? ' selected' : '';
@@ -62,38 +64,42 @@ export function renderTransfer(root, d, an) {
     '<div id="tr-info" class="form-hint">Transfer hanya diizinkan bila lokasi tujuan terdaftar di Master Lokasi gudang tujuan dan Qty ≤ stok tersedia.</div>' +
     '</div>';
 
-  // Kumpulkan riwayat transfer dari seluruh gudang yang melibatkan gudang aktif atau semua transfer
-  var transfers = [];
-  (d.keluar || []).forEach(function (r) {
+  // Kumpulkan riwayat transfer dari seluruh gudang yang melibatkan gudang aktif
+  var transfers: any[] = [];
+  filterActiveRecords(d.keluar).forEach(function (r) {
     if (r.pairId) {
-      transfers.push({ id: r.id, pairId: r.pairId, arah: 'Keluar', tgl: r.tgl, dari: getWhMeta(appState.W.cur).nama + ' (' + r.lok + ')', ke: r.partnerWhId ? getWhMeta(r.partnerWhId).nama : '-', sku: r.sku, nama: r.nama, qty: r.qty, ket: r.ket, by: r.by, type: 'keluar' });
+      transfers.push({ raw: r, id: r.id, pairId: r.pairId, arah: 'Keluar', tgl: r.tgl, txTime: getRecordTxTimestamp(r), creator: getRecordCreator(r), updatedAt: getRecordUpdatedTimestamp(r), dari: getWhMeta(appState.W.cur).nama + ' (' + r.lok + ')', ke: r.partnerWhId ? getWhMeta(r.partnerWhId).nama : '-', sku: r.sku, nama: r.nama, qty: r.qty, ket: r.ket, by: r.by, type: 'keluar' });
     }
   });
-  (d.masuk || []).forEach(function (r) {
+  filterActiveRecords(d.masuk).forEach(function (r) {
     if (r.pairId) {
-      transfers.push({ id: r.id, pairId: r.pairId, arah: 'Masuk', tgl: r.tgl, dari: r.partnerWhId ? getWhMeta(r.partnerWhId).nama : '-', ke: getWhMeta(appState.W.cur).nama + ' (' + r.lok + ')', sku: r.sku, nama: r.nama, qty: r.qty, ket: r.ket, by: r.by, type: 'masuk' });
+      transfers.push({ raw: r, id: r.id, pairId: r.pairId, arah: 'Masuk', tgl: r.tgl, txTime: getRecordTxTimestamp(r), creator: getRecordCreator(r), updatedAt: getRecordUpdatedTimestamp(r), dari: r.partnerWhId ? getWhMeta(r.partnerWhId).nama : '-', ke: getWhMeta(appState.W.cur).nama + ' (' + r.lok + ')', sku: r.sku, nama: r.nama, qty: r.qty, ket: r.ket, by: r.by, type: 'masuk' });
     }
   });
-  transfers.sort(function (a, b) { return String(b.tgl || '').localeCompare(String(a.tgl || '')); });
+  transfers.sort(function (a, b) {
+    return (parseWibDateTimeToMs(b.raw.tx_at || b.raw.created_at || b.tgl) - parseWibDateTimeToMs(a.raw.tx_at || a.raw.created_at || a.tgl)) ||
+      String(b.tgl || '').localeCompare(String(a.tgl || ''));
+  });
 
   html += '<div class="card"><div class="card-header"><h2 class="card-title">Riwayat Transfer Gudang</h2>' +
     '<button type="button" class="btn btn-sm" id="copy-tr-btn">Salin ke Sheets</button></div>' +
-    '<div class="table-wrap"><table><thead><tr><th>Tanggal</th><th>Arah</th><th>Asal</th><th>Tujuan</th><th>SKU</th><th>Nama Produk</th><th class="right">Qty</th><th>Petugas</th><th class="right">Aksi</th></tr></thead><tbody>';
+    '<div class="table-wrap"><table><thead><tr><th>Waktu (WIB)</th><th>Dibuat Oleh</th><th>Arah</th><th>Asal</th><th>Tujuan</th><th>SKU</th><th>Nama Produk</th><th class="right">Qty</th><th>Diubah (WIB)</th><th class="right">Aksi</th></tr></thead><tbody>';
 
   if (transfers.length === 0) {
-    html += '<tr><td colspan="9" class="muted" style="text-align:center;padding:24px">Belum ada riwayat transfer antar-gudang.</td></tr>';
+    html += '<tr><td colspan="10" class="muted" style="text-align:center;padding:24px">Belum ada riwayat transfer antar-gudang.</td></tr>';
   } else {
     transfers.forEach(function (t) {
       html += '<tr>' +
-        '<td class="num">' + esc(t.tgl) + '</td>' +
+        '<td class="mono ts-cell">' + esc(t.txTime) + '</td>' +
+        '<td>' + esc(t.creator) + '</td>' +
         '<td><span class="badge ' + (t.arah === 'Keluar' ? 'badge-warn' : 'badge-ok') + '">' + t.arah + '</span></td>' +
         '<td>' + esc(t.dari) + '</td>' +
         '<td>' + esc(t.ke) + '</td>' +
         '<td class="mono">' + esc(t.sku) + '</td>' +
         '<td>' + esc(t.nama || '-') + '</td>' +
         '<td class="right num">' + fmtNum(t.qty) + '</td>' +
-        '<td>' + esc(t.by || '-') + '</td>' +
-        '<td class="right"><button type="button" class="btn btn-sm btn-danger" data-del-tr-type="' + t.type + '" data-del-tr-id="' + esc(t.id) + '">Hapus Pasangan</button></td>' +
+        '<td class="mono ts-cell">' + esc(t.updatedAt) + '</td>' +
+        '<td class="right" style="white-space:nowrap"><button type="button" class="btn btn-sm" data-detail-tr-id="' + esc(t.id) + '" data-detail-tr-type="' + t.type + '">Detail</button> <button type="button" class="btn btn-sm btn-danger" data-del-tr-type="' + t.type + '" data-del-tr-id="' + esc(t.id) + '">Hapus Pasangan</button></td>' +
         '</tr>';
     });
   }
@@ -174,7 +180,7 @@ export function renderTransfer(root, d, an) {
     var dstMeta = getWhMeta(dstWhId);
 
     var srcNow = curData();
-    srcNow.keluar.push({
+    var outRec = stampCreateMetadata({
       id: uid(),
       tgl: tgl,
       barcode: item.barcode,
@@ -188,9 +194,18 @@ export function renderTransfer(root, d, an) {
       pairId: pid,
       partnerWhId: dstWhId
     });
+    srcNow.keluar.push(outRec);
+    recordAuditEvent(srcNow, {
+      module: 'TRANSFER_GUDANG',
+      action: 'TRANSFER_OUT',
+      entityId: outRec.id,
+      entityLabel: (outRec.sku || '') + ' · ' + dstMeta.nama,
+      summary: 'Transfer Keluar ' + qty + ' PCS ' + (item.nama || item.sku) + ' dari ' + srcLok + ' ke ' + dstMeta.nama,
+      after: outRec
+    });
     writeWarehouseData(appState.W.cur, srcNow);
 
-    dstData.masuk.push({
+    var inRec = stampCreateMetadata({
       id: uid(),
       tgl: tgl,
       barcode: item.barcode,
@@ -204,16 +219,43 @@ export function renderTransfer(root, d, an) {
       pairId: pid,
       partnerWhId: appState.W.cur
     });
+    dstData.masuk.push(inRec);
+    recordAuditEvent(dstData, {
+      module: 'TRANSFER_GUDANG',
+      action: 'TRANSFER_IN',
+      entityId: inRec.id,
+      entityLabel: (inRec.sku || '') + ' · ' + srcMeta.nama,
+      summary: 'Transfer Masuk ' + qty + ' PCS ' + (item.nama || item.sku) + ' dari ' + srcMeta.nama + ' ke ' + dstLok,
+      after: inRec
+    });
     writeWarehouseData(dstWhId, dstData);
 
-    showToast('Transfer ' + fmtNum(qty) + ' PCS ke ' + dstMeta.nama + ' berhasil', 'ok');
+    showToast('Transfer ' + fmtNum(qty) + ' PCS ke ' + dstMeta.nama + ' berhasil (' + (outRec.tx_at || formatWibDateTime()) + ' WIB)', 'ok');
     renderApp();
   });
 
   byId('copy-tr-btn').addEventListener('click', function () {
-    openCopyTSV('Salin Riwayat Transfer Gudang', ['Tanggal', 'Arah', 'Asal', 'Tujuan', 'SKU', 'Nama Produk', 'Qty', 'Keterangan', 'Petugas'], transfers.map(function (t) {
-      return [t.tgl, t.arah, t.dari, t.ke, t.sku, t.nama, t.qty, t.ket, t.by];
+    openCopyTSV('Salin Riwayat Transfer Gudang', ['Waktu (WIB)', 'Dibuat Oleh', 'Tanggal', 'Arah', 'Asal', 'Tujuan', 'SKU', 'Nama Produk', 'Qty', 'Keterangan', 'Terakhir Diubah (WIB)'], transfers.map(function (t) {
+      return [t.txTime, t.creator, t.tgl, t.arah, t.dari, t.ke, t.sku, t.nama, t.qty, t.ket, t.updatedAt];
     }));
+  });
+
+  root.querySelectorAll('[data-detail-tr-id]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var id = b.getAttribute('data-detail-tr-id');
+      var type = b.getAttribute('data-detail-tr-type');
+      var hit = transfers.find(function (t) { return t.id === id && t.type === type; });
+      if (hit && hit.raw) {
+        openTransactionDetailModal(hit.raw, {
+          moduleLabel: 'TRANSFER GUDANG',
+          extraFields: [
+            { label: 'Arah Transfer', value: hit.arah },
+            { label: 'Asal', value: hit.dari },
+            { label: 'Tujuan', value: hit.ke },
+          ]
+        });
+      }
+    });
   });
 
   root.querySelectorAll('[data-del-tr-id]').forEach(function (b) {
@@ -241,19 +283,19 @@ export function getMovementExpiryOptions(d, item) {
   }
 
   // Barang Masuk can also create a Monitor Expire record for the same stock.
-  (d.batches || []).forEach(function (row) {
+  filterActiveRecords(d.batches).forEach(function (row) {
     if (!matches(row, row.lok)) return;
     var exp = parseExpDate(row.exp);
     if (!exp) return;
     batchExpiries.add(exp);
     if (row.status !== 'HABIS' && row.qty > 0) add(exp, Number(row.qty));
   });
-  (d.masuk || []).forEach(function (row) {
+  filterActiveRecords(d.masuk).forEach(function (row) {
     if (!matches(row, row.lok) || !(row.qty > 0)) return;
     var exp = parseExpDate(row.exp);
     if (exp && !batchExpiries.has(exp)) add(exp, Number(row.qty));
   });
-  (d.pindah || []).forEach(function (row) {
+  filterActiveRecords(d.pindah).forEach(function (row) {
     if (!affectsStock(row)) return;
     var from = matches(row, row.dari);
     var to = matches(row, row.ke);
@@ -261,7 +303,7 @@ export function getMovementExpiryOptions(d, item) {
     var exp = parseExpDate(row.exp);
     if (exp) add(exp, Math.abs(Number(row.qty || 0)) * (to ? 1 : -1));
   });
-  (d.keluar || []).forEach(function (row) {
+  filterActiveRecords(d.keluar).forEach(function (row) {
     if (!affectsStock(row) || !matches(row, row.lok)) return;
     var exp = parseExpDate(row.exp);
     if (exp) add(exp, -Math.abs(Number(row.qty || 0)));
@@ -278,9 +320,10 @@ export function getMovementExpiryOptions(d, item) {
 }
 
 export function renderPindah(root, d, an) {
+  var activeMaster = filterActiveRecords(d.master);
   var srcLocs = Array.from(new Set(an.rows.filter(function (r) { return r.qty > 0; }).map(function (r) { return r.lok; }))).sort();
   var masterLocs = new Set((d.lokasi || []).map(normLoc).filter(Boolean));
-  var bcOpts = d.master.map(function (m) { return '<option value="' + esc(m.barcode) + '">' + esc(m.sku + ' — ' + m.nama) + '</option>'; }).join('');
+  var bcOpts = activeMaster.map(function (m) { return '<option value="' + esc(m.barcode) + '">' + esc(m.sku + ' — ' + m.nama) + '</option>'; }).join('');
 
   var html = pageHeaderHtml(
     'Perpindahan Barang',
@@ -296,6 +339,7 @@ export function renderPindah(root, d, an) {
     '<div id="mv-prod-preview" class="muted" style="font-size:12px;margin-top:4px"></div>' +
     '<div id="mv-fefo-chips" class="fefo-chip-row"></div></div>' +
     '<div class="field"><label for="mv-tgl">Tanggal</label><input id="mv-tgl" type="date" class="input" value="' + todayISO() + '" required /></div>' +
+    '<div class="field"><label for="mv-wib-time">Waktu Input Otomatis (WIB)</label><input id="mv-wib-time" type="text" class="input mono ts-live-input" readonly data-live-wib-clock="input" value="' + esc(formatWibDateTime() + ' WIB') + '" /></div>' +
     '<div class="field"><label for="mv-dari">Lokasi Asal</label><div class="scan-row">' +
     '<input id="mv-dari" class="input mono" type="text" list="dl-mv-dari" placeholder="Scan atau ketik lokasi asal" autocomplete="off" enterkeyhint="next" required />' +
     '<button type="button" class="btn" id="mv-dari-camera" aria-label="Scan lokasi asal dengan kamera">Kamera</button></div></div>' +
@@ -319,9 +363,9 @@ export function renderPindah(root, d, an) {
     '</div>';
 
   var q = appState.searchState.pindah.trim().toUpperCase();
-  var rows = (d.pindah || []).slice().reverse().filter(function (r) {
+  var rows = filterActiveRecords(d.pindah).slice().reverse().filter(function (r) {
     if (!q) return true;
-    return [r.tgl, r.dari, r.ke, r.barcode, r.sku, r.nama, r.exp, r.by].join(' ').toUpperCase().indexOf(q) >= 0;
+    return [r.tgl, r.dari, r.ke, r.barcode, r.sku, r.nama, r.exp, r.by, getRecordTxTimestamp(r), getRecordUpdatedTimestamp(r), getRecordCreator(r)].join(' ').toUpperCase().indexOf(q) >= 0;
   });
   var shown = rows.slice(0, 100);
 
@@ -330,14 +374,15 @@ export function renderPindah(root, d, an) {
     '<div class="search-wrap"><input id="search-pindah" type="search" class="input" placeholder="Cari lokasi, SKU, nama…" value="' + esc(appState.searchState.pindah) + '" /><span class="search-kbd">/</span></div>' +
     '<button type="button" class="btn" id="copy-pindah-btn">Salin ke Sheets</button>' +
     '</div>' +
-    '<div class="table-wrap"><table><thead><tr><th>Tanggal</th><th>Dari</th><th>Ke</th><th>Barcode</th><th>SKU</th><th>Nama Produk</th><th>Expiry Date</th><th class="right">Qty</th><th>Petugas</th><th class="right">Aksi</th></tr></thead><tbody>';
+    '<div class="table-wrap"><table><thead><tr><th>Waktu (WIB)</th><th>Dibuat Oleh</th><th>Dari</th><th>Ke</th><th>Barcode</th><th>SKU</th><th>Nama Produk</th><th>Expiry Date</th><th class="right">Qty</th><th>Diubah (WIB)</th><th class="right">Aksi</th></tr></thead><tbody>';
 
   if (shown.length === 0) {
-    html += '<tr><td colspan="10" class="muted" style="text-align:center;padding:24px">Belum ada perpindahan barang tercatat.</td></tr>';
+    html += '<tr><td colspan="11" class="muted" style="text-align:center;padding:24px">Belum ada perpindahan barang tercatat.</td></tr>';
   } else {
     shown.forEach(function (r) {
       html += '<tr>' +
-        '<td class="num">' + esc(r.tgl || '-') + '</td>' +
+        '<td class="mono ts-cell">' + esc(getRecordTxTimestamp(r)) + '</td>' +
+        '<td>' + esc(getRecordCreator(r)) + '</td>' +
         '<td><span class="masuk-loc-pill">' + esc(r.dari) + '</span></td>' +
         '<td><span class="masuk-loc-pill">' + esc(r.ke) + '</span></td>' +
         '<td class="mono">' + esc(r.barcode || '-') + '</td>' +
@@ -345,8 +390,9 @@ export function renderPindah(root, d, an) {
         '<td>' + esc(r.nama || '-') + '</td>' +
         '<td class="num">' + esc(r.exp || '-') + '</td>' +
         '<td class="right num">' + fmtNum(r.qty) + '</td>' +
-        '<td>' + esc(r.by || '-') + '</td>' +
+        '<td class="mono ts-cell">' + esc(getRecordUpdatedTimestamp(r)) + '</td>' +
         '<td class="right" style="white-space:nowrap">' +
+        '<button type="button" class="btn btn-sm" data-detail-pindah="' + esc(r.id) + '">Detail</button> ' +
         '<button type="button" class="btn btn-sm" data-wa-pindah="' + esc(r.id) + '">WA</button> ' +
         '<button type="button" class="btn btn-sm btn-danger" data-del-pindah="' + esc(r.id) + '">Hapus</button></td>' +
         '</tr>';
@@ -423,7 +469,7 @@ export function renderPindah(root, d, an) {
       fefoChipsEl.innerHTML = '';
       return;
     }
-    var mf = findMasterByBarcode(d.master, b) || findMasterBySku(d.master, b);
+    var mf = findMasterByBarcode(activeMaster, b) || findMasterBySku(activeMaster, b);
     var stkHit = !mf ? an.rows.find(function (r) { return r.qty > 0 && (normBarcode(r.barcode) === b || normSku(r.sku) === normSku(b)); }) : null;
     var skuTarget = mf ? normSku(mf.sku) : (stkHit ? normSku(stkHit.sku) : normSku(b));
     var bcTarget = mf ? normBarcode(mf.barcode || b) : (stkHit ? normBarcode(stkHit.barcode || b) : b);
@@ -555,7 +601,7 @@ export function renderPindah(root, d, an) {
       showToast(selected ? 'Qty harus lebih dari 0 dan maksimal ' + fmtNum(selected.qty) + ' PCS untuk pilihan expiry ini' : 'Stok atau expiry di lokasi asal berubah. Pilih ulang produk.', 'warn');
       return;
     }
-    dNow.pindah.push({
+    var newPindah = stampCreateMetadata({
       id: uid(),
       tgl: tgl,
       dari: dari,
@@ -568,9 +614,18 @@ export function renderPindah(root, d, an) {
       by: appState.W.user,
       n: 1
     });
+    dNow.pindah.push(newPindah);
+    recordAuditEvent(dNow, {
+      module: 'PINDAH_LOKASI',
+      action: 'CREATE',
+      entityId: newPindah.id,
+      entityLabel: (newPindah.sku || '') + ' · ' + dari + ' → ' + ke,
+      summary: 'Pindah Lokasi ' + (newPindah.nama || newPindah.sku) + ': ' + dari + ' → ' + ke + ' (' + qty + ' PCS)',
+      after: newPindah
+    });
     writeWarehouseData(appState.W.cur, dNow);
     playBeep(true);
-    showToast('Perpindahan barang dicatat (' + dari + ' → ' + ke + ')', 'ok');
+    showToast('Perpindahan barang dicatat (' + dari + ' → ' + ke + ' · ' + (newPindah.tx_at || formatWibDateTime()) + ' WIB)', 'ok');
     renderApp();
   });
 
@@ -582,11 +637,19 @@ export function renderPindah(root, d, an) {
     );
   });
 
+  root.querySelectorAll('[data-detail-pindah]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var id = b.getAttribute('data-detail-pindah');
+      var target = rows.find(function (x) { return x.id === id; });
+      if (target) openTransactionDetailModal(target, { moduleLabel: 'PERPINDAHAN LOKASI' });
+    });
+  });
+
   root.querySelectorAll('[data-wa-pindah]').forEach(function (b) {
     b.addEventListener('click', function () {
       var id = b.getAttribute('data-wa-pindah');
       var dNow = curData();
-      var target = (dNow.pindah || []).find(function (x) { return x.id === id; });
+      var target = (dNow.pindah || []).find(function (x) { return x.id === id && !isRecordDeleted(x); });
       if (!target) return;
       openWhatsappSlipModal(
         'Slip Perpindahan Barang — WhatsApp',
@@ -604,8 +667,8 @@ export function renderPindah(root, d, an) {
   });
 
   byId('copy-pindah-btn').addEventListener('click', function () {
-    openCopyTSV('Salin Perpindahan Barang', ['Tanggal', 'Dari', 'Ke', 'Barcode', 'SKU', 'Nama Produk', 'Expiry Date', 'Qty', 'Petugas'], rows.map(function (r) {
-      return [r.tgl, r.dari, r.ke, r.barcode, r.sku, r.nama, r.exp, r.qty, r.by];
+    openCopyTSV('Salin Perpindahan Barang', ['Waktu (WIB)', 'Dibuat Oleh', 'Tanggal', 'Dari', 'Ke', 'Barcode', 'SKU', 'Nama Produk', 'Expiry Date', 'Qty', 'Terakhir Diubah (WIB)'], rows.map(function (r) {
+      return [getRecordTxTimestamp(r), getRecordCreator(r), r.tgl, r.dari, r.ke, r.barcode, r.sku, r.nama, r.exp, r.qty, getRecordUpdatedTimestamp(r)];
     }));
   });
 

@@ -1,3 +1,4 @@
+import { clearSoftDeleteMetadata, filterActiveRecords, formatLegacyOrWibTimestamp, formatWibDateTime, getRecordCreator, getRecordTxTimestamp, getRecordUpdatedTimestamp, isRecordDeleted, recordAuditEvent, stampCreateMetadata, stampSoftDeleteMetadata, stampUpdateMetadata } from '../core/auditTimestamp.ts';
 import { buildSampleData, isLocalDevEnvironment } from '../core/seedData.ts';
 import { addSupplierToWarehouse, getAllSuppliers, isDefaultSupplier, normalizeSupplierName, removeSupplierFromWarehouse } from '../core/suratJalan.ts';
 import { computeWarehouseAnalysis } from '../core/stockEngine.ts';
@@ -5,7 +6,7 @@ import { curData, defaultWhData, deleteWarehouseStorage, getWhMeta, readWarehous
 import { exportAllDatabaseExcel, importWorkbookToActive, parseDelimitedLines } from '../services/xlsxService.ts';
 import { ROLE_LABELS, appState, renderApp } from '../state/store.ts';
 import { connectGoogleCloudSync, disconnectGoogleCloudSync, logoutAppSession } from '../ui/authGate.ts';
-import { closeTextModal, confirmDialog, iconSvg, openCopyTSV, openTextModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
+import { closeTextModal, confirmDialog, iconSvg, openCopyTSV, openTextModal, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { defaultTabForRole, getEffectiveRole, persistPinSession, refreshPinStatus } from '../ui/rbac.ts';
 import { defaultCutoffISO, esc, fmtNum, inferProductCategory, normBarcode, normLoc, normSku, parseDate, parseQty } from '../utils/format.ts';
 import { byId, targetEl } from '../utils/dom.ts';
@@ -200,7 +201,7 @@ export function upsertSingleMasterItem(
   for (var i = 0; i < whData.master.length; i++) {
     if (editIdx !== null && editIdx !== undefined && i === editIdx) continue;
     var other = whData.master[i];
-    if (!other) continue;
+    if (!other || isRecordDeleted(other)) continue;
     var oBc = normBarcode(other.barcode);
     var oSku = normSku(other.sku);
     if (bc && oBc && bc === oBc) {
@@ -214,18 +215,46 @@ export function upsertSingleMasterItem(
     }
   }
 
+  if (editIdx !== null && editIdx !== undefined) {
+    var curMaster = whData.master[editIdx];
+    var beforeSnap = Object.assign({}, curMaster);
+    var updatedObj: Record<string, any> = Object.assign({}, curMaster, {
+      barcode: bc,
+      sku: sku,
+      nama: nama
+    });
+    if (kat) updatedObj.kategori = kat;
+    else delete updatedObj.kategori;
+    stampUpdateMetadata(updatedObj, beforeSnap);
+    whData.master[editIdx] = updatedObj;
+    recordAuditEvent(whData, {
+      module: 'MASTER_BARANG',
+      action: 'UPDATE',
+      entityId: String(updatedObj.id || updatedObj.sku || editIdx),
+      entityLabel: updatedObj.sku + ' · ' + updatedObj.nama,
+      summary: 'Edit 1 Master Barang: ' + updatedObj.nama + ' (' + updatedObj.sku + ')',
+      before: beforeSnap,
+      after: updatedObj
+    });
+    return { ok: true, mode: 'edit', item: updatedObj };
+  }
+
   var nextObj: Record<string, any> = {
     barcode: bc,
     sku: sku,
     nama: nama
   };
   if (kat) nextObj.kategori = kat;
-
-  if (editIdx !== null && editIdx !== undefined) {
-    whData.master[editIdx] = nextObj;
-    return { ok: true, mode: 'edit', item: nextObj };
-  }
+  stampCreateMetadata(nextObj);
   whData.master.push(nextObj);
+  recordAuditEvent(whData, {
+    module: 'MASTER_BARANG',
+    action: 'CREATE',
+    entityId: String(nextObj.id || nextObj.sku),
+    entityLabel: nextObj.sku + ' · ' + nextObj.nama,
+    summary: 'Tambah 1 Master Barang: ' + nextObj.nama + ' (' + nextObj.sku + ')',
+    after: nextObj
+  });
   return { ok: true, mode: 'add', item: nextObj };
 }
 
@@ -263,11 +292,38 @@ export function upsertSingleMasterLocation(
     }
   }
 
+  if (!whData.lokasiMeta || typeof whData.lokasiMeta !== 'object') whData.lokasiMeta = {};
+
   if (editIdx !== null && editIdx !== undefined) {
+    var oldLoc = normLoc(whData.lokasi[editIdx]);
+    var oldMeta = whData.lokasiMeta[oldLoc] ? Object.assign({}, whData.lokasiMeta[oldLoc]) : { id: oldLoc, lok: oldLoc };
+    var nextMeta = clearSoftDeleteMetadata(stampUpdateMetadata(Object.assign({}, oldMeta, { id: lok, lok: lok }), oldMeta));
+    if (oldLoc && oldLoc !== lok) delete whData.lokasiMeta[oldLoc];
+    whData.lokasiMeta[lok] = nextMeta;
     whData.lokasi[editIdx] = lok;
+    recordAuditEvent(whData, {
+      module: 'MASTER_LOKASI',
+      action: 'UPDATE',
+      entityId: lok,
+      entityLabel: lok,
+      summary: 'Edit 1 Master Lokasi: ' + oldLoc + ' -> ' + lok,
+      before: { lok: oldLoc },
+      after: nextMeta
+    });
     return { ok: true, mode: 'edit', lokasi: lok };
   }
+
+  var createdMeta = clearSoftDeleteMetadata(stampCreateMetadata(Object.assign({}, whData.lokasiMeta[lok] || {}, { id: lok, lok: lok })));
+  whData.lokasiMeta[lok] = createdMeta;
   whData.lokasi.push(lok);
+  recordAuditEvent(whData, {
+    module: 'MASTER_LOKASI',
+    action: 'CREATE',
+    entityId: lok,
+    entityLabel: lok,
+    summary: 'Tambah 1 Master Lokasi: ' + lok,
+    after: createdMeta
+  });
   return { ok: true, mode: 'add', lokasi: lok };
 }
 
@@ -398,11 +454,26 @@ export function bulkImportMasterItems(
   }
 
   var targetList: any[] = mode === 'replace' ? [] : whData.master.map(function (m: any) { return Object.assign({}, m); });
+  var softDeletedPreserved: any[] = [];
+  if (mode === 'replace') {
+    whData.master.forEach(function (m: any) {
+      if (!m) return;
+      if (isRecordDeleted(m)) {
+        softDeletedPreserved.push(Object.assign({}, m));
+      } else {
+        var archived = Object.assign({}, m);
+        stampSoftDeleteMetadata(archived);
+        softDeletedPreserved.push(archived);
+      }
+    });
+  }
+
   var seenBc = new Set<string>();
   var seenSku = new Set<string>();
   var seen5000054Bc = new Set<string>();
 
   targetList.forEach(function (m: any) {
+    if (isRecordDeleted(m)) return;
     var bc = normBarcode(m.barcode);
     var sku = normSku(m.sku);
     if (bc) seenBc.add(bc);
@@ -438,6 +509,7 @@ export function bulkImportMasterItems(
 
     var obj: Record<string, any> = { barcode: bc, sku: sku, nama: nama };
     if (kat) obj.kategori = kat;
+    stampCreateMetadata(obj);
     targetList.push(obj);
     if (bc) seenBc.add(bc);
     if (sku === '5000054' && bc) seen5000054Bc.add(bc);
@@ -451,7 +523,7 @@ export function bulkImportMasterItems(
       added: 0,
       skippedDup: skippedDup,
       skippedInvalid: skippedInvalid,
-      totalNow: whData.master.length,
+      totalNow: filterActiveRecords(whData.master).length,
       error: 'Tidak ada baris Master Barang yang valid (SKU dan Nama wajib diisi).'
     };
   }
@@ -461,18 +533,27 @@ export function bulkImportMasterItems(
       added: 0,
       skippedDup: 0,
       skippedInvalid: skippedInvalid,
-      totalNow: whData.master.length,
+      totalNow: filterActiveRecords(whData.master).length,
       error: 'Tidak ada baris Master Barang yang valid (SKU dan Nama wajib diisi).'
     };
   }
 
-  whData.master = targetList;
+  whData.master = mode === 'replace' ? targetList.concat(softDeletedPreserved) : targetList;
+  var activeTotal = filterActiveRecords(whData.master).length;
+  recordAuditEvent(whData, {
+    module: 'MASTER_BARANG',
+    action: 'BULK_UPLOAD',
+    entityId: 'bulk_master_' + Date.now().toString(36),
+    entityLabel: added + ' barang (' + mode + ')',
+    summary: 'Bulk upload Master Barang (' + mode + '): +' + added + ' baru, total aktif ' + activeTotal,
+    after: { mode: mode, added: added, skippedDup: skippedDup, skippedInvalid: skippedInvalid, totalNow: activeTotal }
+  });
   return {
     ok: true,
     added: added,
     skippedDup: skippedDup,
     skippedInvalid: skippedInvalid,
-    totalNow: targetList.length
+    totalNow: activeTotal
   };
 }
 
@@ -486,6 +567,17 @@ export function bulkImportMasterLocations(
   }
   if (!Array.isArray(rawLocs) || rawLocs.length === 0) {
     return { ok: false, added: 0, skippedDup: 0, skippedInvalid: 0, totalNow: whData.lokasi.length, error: 'Tidak ada lokasi untuk diunggah.' };
+  }
+
+  if (!whData.lokasiMeta || typeof whData.lokasiMeta !== 'object') whData.lokasiMeta = {};
+
+  if (mode === 'replace') {
+    whData.lokasi.forEach(function (prev: string) {
+      var k = normLoc(prev);
+      if (k) {
+        whData.lokasiMeta[k] = stampSoftDeleteMetadata(Object.assign({ id: k, lok: k }, whData.lokasiMeta[k] || {}));
+      }
+    });
   }
 
   var targetList: string[] = mode === 'replace' ? [] : whData.lokasi.map(normLoc).filter(Boolean);
@@ -508,6 +600,7 @@ export function bulkImportMasterLocations(
     }
     seen.add(lok);
     targetList.push(lok);
+    whData.lokasiMeta[lok] = clearSoftDeleteMetadata(stampCreateMetadata(Object.assign({}, whData.lokasiMeta[lok] || {}, { id: lok, lok: lok })));
     added++;
   });
 
@@ -523,6 +616,14 @@ export function bulkImportMasterLocations(
   }
 
   whData.lokasi = targetList;
+  recordAuditEvent(whData, {
+    module: 'MASTER_LOKASI',
+    action: 'BULK_UPLOAD',
+    entityId: 'bulk_lokasi_' + Date.now().toString(36),
+    entityLabel: added + ' lokasi (' + mode + ')',
+    summary: 'Bulk upload Master Lokasi (' + mode + '): +' + added + ' baru, total ' + targetList.length,
+    after: { mode: mode, added: added, skippedDup: skippedDup, skippedInvalid: skippedInvalid, totalNow: targetList.length }
+  });
   return {
     ok: true,
     added: added,
@@ -537,12 +638,13 @@ export function renderMasterImpor(root, d) {
   var masterList = Array.isArray(d.master) ? d.master : [];
   var lokasiList = Array.isArray(d.lokasi) ? d.lokasi : [];
 
-  if (appState.masterEditIdx !== null && (appState.masterEditIdx < 0 || appState.masterEditIdx >= masterList.length)) {
+  if (appState.masterEditIdx !== null && (appState.masterEditIdx < 0 || appState.masterEditIdx >= masterList.length || isRecordDeleted(masterList[appState.masterEditIdx]))) {
     appState.masterEditIdx = null;
   }
   if (appState.lokasiEditIdx !== null && (appState.lokasiEditIdx < 0 || appState.lokasiEditIdx >= lokasiList.length)) {
     appState.lokasiEditIdx = null;
   }
+  var activeMasterCount = filterActiveRecords(masterList).length;
 
   var editingMasterItem = appState.masterEditIdx !== null ? masterList[appState.masterEditIdx] : null;
   var editingMasterSnapshot = editingMasterItem ? { sku: editingMasterItem.sku, barcode: editingMasterItem.barcode } : null;
@@ -671,15 +773,16 @@ export function renderMasterImpor(root, d) {
     return masterList.map(function (m, idx) {
       return { item: m, idx: idx };
     }).filter(function (entry) {
+      if (!entry.item || isRecordDeleted(entry.item)) return false;
       if (!masterQ) return true;
       var m = entry.item;
-      return [m.barcode, m.sku, m.nama, inferProductCategory(m.nama, m.kategori)].join(' ').toUpperCase().indexOf(masterQ) >= 0;
+      return [m.barcode, m.sku, m.nama, inferProductCategory(m.nama, m.kategori), getRecordTxTimestamp(m), getRecordCreator(m)].join(' ').toUpperCase().indexOf(masterQ) >= 0;
     });
   }
 
   function buildMasterTbodyHtml(rowsWithIdx: Array<{ item: any; idx: number }>) {
     if (!rowsWithIdx.length) {
-      return '<tr><td colspan="5" class="muted" style="text-align:center;padding:20px">' + (masterList.length ? 'Tidak ada barang yang cocok dengan pencarian.' : 'Belum ada Master Barang.') + '</td></tr>';
+      return '<tr><td colspan="8" class="muted" style="text-align:center;padding:20px">' + (activeMasterCount ? 'Tidak ada barang yang cocok dengan pencarian.' : 'Belum ada Master Barang.') + '</td></tr>';
     }
     return rowsWithIdx.map(function (entry) {
       var m = entry.item;
@@ -689,7 +792,11 @@ export function renderMasterImpor(root, d) {
         '<td class="mono">' + esc(m.sku) + '</td>' +
         '<td>' + esc(m.nama) + '</td>' +
         '<td>' + esc(inferProductCategory(m.nama, m.kategori)) + '</td>' +
+        '<td class="mono ts-cell">' + esc(getRecordTxTimestamp(m)) + '</td>' +
+        '<td>' + esc(getRecordCreator(m)) + '</td>' +
+        '<td class="mono ts-cell">' + esc(getRecordUpdatedTimestamp(m)) + '</td>' +
         '<td class="right" style="white-space:nowrap">' +
+        '<button type="button" class="btn btn-sm" data-detail-master-idx="' + entry.idx + '">Detail</button> ' +
         '<button type="button" class="btn btn-sm" data-edit-master-idx="' + entry.idx + '">' + (isEditing ? 'Sedang Diedit' : 'Edit') + '</button> ' +
         '<button type="button" class="btn btn-sm btn-danger" data-del-master-idx="' + entry.idx + '">Hapus</button>' +
         '</td>' +
@@ -703,19 +810,25 @@ export function renderMasterImpor(root, d) {
       return { lok: String(l || ''), idx: idx };
     }).filter(function (entry) {
       if (!lokQ) return true;
-      return entry.lok.toUpperCase().indexOf(lokQ) >= 0;
+      var lMeta = (d.lokasiMeta && d.lokasiMeta[entry.lok]) || null;
+      return [entry.lok, getRecordCreator(lMeta), getRecordTxTimestamp(lMeta)].join(' ').toUpperCase().indexOf(lokQ) >= 0;
     });
   }
 
   function buildLokasiTbodyHtml(rowsWithIdx: Array<{ lok: string; idx: number }>) {
     if (!rowsWithIdx.length) {
-      return '<tr><td colspan="2" class="muted" style="text-align:center;padding:20px">' + (lokasiList.length ? 'Tidak ada lokasi yang cocok dengan pencarian.' : 'Belum ada Master Lokasi.') + '</td></tr>';
+      return '<tr><td colspan="5" class="muted" style="text-align:center;padding:20px">' + (lokasiList.length ? 'Tidak ada lokasi yang cocok dengan pencarian.' : 'Belum ada Master Lokasi.') + '</td></tr>';
     }
     return rowsWithIdx.map(function (entry) {
       var isEditing = appState.lokasiEditIdx === entry.idx;
+      var lMeta = (d.lokasiMeta && d.lokasiMeta[entry.lok]) || {};
       return '<tr' + (isEditing ? ' class="tr-highlight"' : '') + '>' +
         '<td><span class="masuk-loc-pill">' + esc(entry.lok) + '</span></td>' +
+        '<td class="mono ts-cell">' + esc(getRecordTxTimestamp(lMeta)) + '</td>' +
+        '<td>' + esc(getRecordCreator(lMeta)) + '</td>' +
+        '<td class="mono ts-cell">' + esc(getRecordUpdatedTimestamp(lMeta)) + '</td>' +
         '<td class="right" style="white-space:nowrap">' +
+        '<button type="button" class="btn btn-sm" data-detail-lokasi-idx="' + entry.idx + '">Detail</button> ' +
         '<button type="button" class="btn btn-sm" data-edit-lokasi-idx="' + entry.idx + '">' + (isEditing ? 'Sedang Diedit' : 'Edit') + '</button> ' +
         '<button type="button" class="btn btn-sm btn-danger" data-del-lokasi-idx="' + entry.idx + '">Hapus</button>' +
         '</td>' +
@@ -729,7 +842,7 @@ export function renderMasterImpor(root, d) {
   html += '<div class="grid-2">' +
     '<div class="card"><div class="card-header"><h2 class="card-title">Master Barang Tersimpan</h2>' +
     '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
-    '<span class="badge badge-neutral" id="master-count-badge">' + fmtNum(masterRowsWithIdx.length) + '/' + fmtNum(masterList.length) + '</span>' +
+    '<span class="badge badge-neutral" id="master-count-badge">' + fmtNum(masterRowsWithIdx.length) + '/' + fmtNum(activeMasterCount) + '</span>' +
     '<button type="button" class="btn btn-sm" id="copy-master-btn">Salin TSV</button>' +
     '</div></div>' +
     '<div class="toolbar" style="margin-bottom:10px">' +
@@ -738,7 +851,7 @@ export function renderMasterImpor(root, d) {
     '<button type="button" class="btn btn-sm" id="master-search-clear"' + (appState.masterSearch ? '' : ' style="display:none"') + '>Hapus Cari</button>' +
     '</div>' +
     '</div>' +
-    '<div class="table-wrap" style="max-height:380px"><table><thead><tr><th>Barcode</th><th>SKU</th><th>Nama Produk</th><th>Kategori</th><th class="right">Aksi</th></tr></thead><tbody id="master-table-body">' +
+    '<div class="table-wrap" style="max-height:380px"><table><thead><tr><th>Barcode</th><th>SKU</th><th>Nama Produk</th><th>Kategori</th><th>Dibuat (WIB)</th><th>Dibuat Oleh</th><th>Diubah (WIB)</th><th class="right">Aksi</th></tr></thead><tbody id="master-table-body">' +
     buildMasterTbodyHtml(masterRowsWithIdx) +
     '</tbody></table></div></div>' +
 
@@ -753,7 +866,7 @@ export function renderMasterImpor(root, d) {
     '<button type="button" class="btn btn-sm" id="lokasi-search-clear"' + (appState.lokasiSearch ? '' : ' style="display:none"') + '>Hapus Cari</button>' +
     '</div>' +
     '</div>' +
-    '<div class="table-wrap" style="max-height:380px"><table><thead><tr><th>Lokasi</th><th class="right">Aksi</th></tr></thead><tbody id="lokasi-table-body">' +
+    '<div class="table-wrap" style="max-height:380px"><table><thead><tr><th>Lokasi</th><th>Dibuat (WIB)</th><th>Dibuat Oleh</th><th>Diubah (WIB)</th><th class="right">Aksi</th></tr></thead><tbody id="lokasi-table-body">' +
     buildLokasiTbodyHtml(lokasiRowsWithIdx) +
     '</tbody></table></div></div></div>';
 
@@ -765,12 +878,15 @@ export function renderMasterImpor(root, d) {
   var supplierRowsHtml = allSuppliers.map(function (sup, idx) {
     var isBuiltIn = isDefaultSupplier(sup);
     var isCustom = !isBuiltIn && customSupplierSet.has(normalizeSupplierName(sup));
+    var sMeta = (d.supplierMeta && d.supplierMeta[normalizeSupplierName(sup)]) || {};
     return '<tr>' +
       '<td class="num">' + (idx + 1) + '</td>' +
       '<td><strong>' + esc(sup) + '</strong></td>' +
       '<td>' + (isBuiltIn
         ? '<span class="badge badge-neutral">Bawaan</span>'
         : (isCustom ? '<span class="badge badge-info">Tambahan</span>' : '<span class="badge badge-neutral">Riwayat</span>')) + '</td>' +
+      '<td class="mono ts-cell">' + esc(getRecordTxTimestamp(sMeta)) + '</td>' +
+      '<td>' + esc(getRecordCreator(sMeta)) + '</td>' +
       '<td class="right">' +
       (isCustom
         ? '<button type="button" class="btn btn-sm btn-danger" data-del-supplier="' + esc(sup) + '">Hapus</button>'
@@ -793,7 +909,7 @@ export function renderMasterImpor(root, d) {
     '</div></div>' +
     '<p class="form-hint" style="margin:0">Supplier baru otomatis dirapikan ke huruf besar dan langsung muncul di pilihan Supplier pada halaman Surat Jalan.</p>' +
     '</form>' +
-    '<div class="table-wrap" style="max-height:280px"><table><thead><tr><th style="width:44px">No</th><th>Nama Supplier</th><th>Jenis</th><th class="right">Aksi</th></tr></thead><tbody id="supplier-table-body">' +
+    '<div class="table-wrap" style="max-height:280px"><table><thead><tr><th style="width:44px">No</th><th>Nama Supplier</th><th>Jenis</th><th>Dibuat (WIB)</th><th>Dibuat Oleh</th><th class="right">Aksi</th></tr></thead><tbody id="supplier-table-body">' +
     supplierRowsHtml +
     '</tbody></table></div></div>';
 
@@ -838,15 +954,16 @@ export function renderMasterImpor(root, d) {
       batches: 0,
       cycleCounts: 0
     };
-    (whData.masuk || []).forEach(function (r) { if (matchesMasterRecord(r, targetItem)) counts.masuk++; });
-    (whData.keluar || []).forEach(function (r) { if (matchesMasterRecord(r, targetItem)) counts.keluar++; });
-    (whData.pindah || []).forEach(function (r) { if (matchesMasterRecord(r, targetItem)) counts.pindah++; });
-    (whData.defect || []).forEach(function (r) { if (matchesMasterRecord(r, targetItem)) counts.defect++; });
-    (whData.inboundRegister || []).forEach(function (r) { if (matchesMasterRecord(r, targetItem)) counts.inboundRegister++; });
-    (whData.batches || []).forEach(function (r) { if (matchesMasterRecord(r, targetItem)) counts.batches++; });
+    (whData.masuk || []).forEach(function (r) { if (!isRecordDeleted(r) && matchesMasterRecord(r, targetItem)) counts.masuk++; });
+    (whData.keluar || []).forEach(function (r) { if (!isRecordDeleted(r) && matchesMasterRecord(r, targetItem)) counts.keluar++; });
+    (whData.pindah || []).forEach(function (r) { if (!isRecordDeleted(r) && matchesMasterRecord(r, targetItem)) counts.pindah++; });
+    (whData.defect || []).forEach(function (r) { if (!isRecordDeleted(r) && matchesMasterRecord(r, targetItem)) counts.defect++; });
+    (whData.inboundRegister || []).forEach(function (r) { if (!isRecordDeleted(r) && matchesMasterRecord(r, targetItem)) counts.inboundRegister++; });
+    (whData.batches || []).forEach(function (r) { if (!isRecordDeleted(r) && matchesMasterRecord(r, targetItem)) counts.batches++; });
     (whData.cycleCounts || []).forEach(function (sess) {
+      if (isRecordDeleted(sess)) return;
       (sess.items || []).forEach(function (it) {
-        if (matchesMasterRecord(it, targetItem)) counts.cycleCounts++;
+        if (!isRecordDeleted(it) && matchesMasterRecord(it, targetItem)) counts.cycleCounts++;
       });
     });
     var details: string[] = [];
@@ -875,15 +992,15 @@ export function renderMasterImpor(root, d) {
       defect: 0,
       batches: 0
     };
-    (whData.opening || []).forEach(function (r) { if (normLoc(r.lok) === want) c.opening++; });
-    (whData.allstock || []).forEach(function (r) { if (normLoc(r.lok) === want) c.allstock++; });
-    (whData.masuk || []).forEach(function (r) { if (normLoc(r.lok) === want) c.masuk++; });
-    (whData.keluar || []).forEach(function (r) { if (normLoc(r.lok) === want) c.keluar++; });
+    (whData.opening || []).forEach(function (r) { if (!isRecordDeleted(r) && normLoc(r.lok) === want) c.opening++; });
+    (whData.allstock || []).forEach(function (r) { if (!isRecordDeleted(r) && normLoc(r.lok) === want) c.allstock++; });
+    (whData.masuk || []).forEach(function (r) { if (!isRecordDeleted(r) && normLoc(r.lok) === want) c.masuk++; });
+    (whData.keluar || []).forEach(function (r) { if (!isRecordDeleted(r) && normLoc(r.lok) === want) c.keluar++; });
     (whData.pindah || []).forEach(function (r) {
-      if (normLoc(r.dari) === want || normLoc(r.ke) === want) c.pindah++;
+      if (!isRecordDeleted(r) && (normLoc(r.dari) === want || normLoc(r.ke) === want)) c.pindah++;
     });
-    (whData.defect || []).forEach(function (r) { if (normLoc(r.lok) === want) c.defect++; });
-    (whData.batches || []).forEach(function (r) { if (normLoc(r.lok) === want) c.batches++; });
+    (whData.defect || []).forEach(function (r) { if (!isRecordDeleted(r) && normLoc(r.lok) === want) c.defect++; });
+    (whData.batches || []).forEach(function (r) { if (!isRecordDeleted(r) && normLoc(r.lok) === want) c.batches++; });
 
     var details: string[] = [];
     if (c.opening) details.push(c.opening + ' Stok Awal');
@@ -939,7 +1056,7 @@ export function renderMasterImpor(root, d) {
     if (saveMode === 'replace') {
       confirmDialog(
         'Timpa Seluruh Master Barang?',
-        '<p style="margin:0">Mode <strong>Timpa</strong> akan mengganti seluruh daftar Master Barang gudang aktif (' + fmtNum(masterList.length) + ' item saat ini) dengan data hasil unggahan baru. Lanjutkan?</p>',
+        '<p style="margin:0">Mode <strong>Timpa</strong> akan mengganti seluruh daftar Master Barang gudang aktif (' + fmtNum(activeMasterCount) + ' item saat ini) dengan data hasil unggahan baru. Lanjutkan?</p>',
         applyFn,
         true
       );
@@ -1195,7 +1312,7 @@ export function renderMasterImpor(root, d) {
     var tbody = byId('master-table-body');
     if (tbody) tbody.innerHTML = buildMasterTbodyHtml(filtered);
     var badge = byId('master-count-badge');
-    if (badge) badge.textContent = fmtNum(filtered.length) + '/' + fmtNum(masterList.length);
+    if (badge) badge.textContent = fmtNum(filtered.length) + '/' + fmtNum(activeMasterCount);
     var clr = byId('master-search-clear');
     if (clr) clr.style.display = appState.masterSearch ? '' : 'none';
   }
@@ -1234,12 +1351,20 @@ export function renderMasterImpor(root, d) {
     updateLokasiTableInPlace();
   });
 
-  // Delegated actions for Master Barang table (Edit & Delete single item)
+  // Delegated actions for Master Barang table (Detail, Edit & Soft Delete single item)
   byId('master-table-body')?.addEventListener('click', function (e) {
+    var detailBtn = (e.target as Element | null)?.closest('[data-detail-master-idx]');
+    if (detailBtn) {
+      var detailIdx = Number(detailBtn.getAttribute('data-detail-master-idx'));
+      var mItem = masterList[detailIdx];
+      if (mItem) openTransactionDetailModal(mItem, { title: 'Detail Master Barang', moduleLabel: 'MASTER BARANG' });
+      return;
+    }
+
     var editBtn = (e.target as Element | null)?.closest('[data-edit-master-idx]');
     if (editBtn) {
       var editIdx = Number(editBtn.getAttribute('data-edit-master-idx'));
-      if (!masterList[editIdx]) return;
+      if (!masterList[editIdx] || isRecordDeleted(masterList[editIdx])) return;
       appState.masterEditIdx = editIdx;
       appState.masterInputMode = 'single';
       renderApp();
@@ -1256,7 +1381,7 @@ export function renderMasterImpor(root, d) {
     var idx = Number(delBtn.getAttribute('data-del-master-idx'));
     var dNow = curData();
     var target = (dNow.master || [])[idx];
-    if (!target) return;
+    if (!target || isRecordDeleted(target)) return;
 
     var usage = getMasterItemTransactionUsage(dNow, target);
     if (usage.total > 0) {
@@ -1273,7 +1398,7 @@ export function renderMasterImpor(root, d) {
 
     confirmDialog(
       'Konfirmasi Hapus Master Barang',
-      '<p style="margin:0 0 8px">Anda yakin ingin menghapus 1 barang berikut dari Master Data gudang aktif?</p>' +
+      '<p style="margin:0 0 8px">Anda yakin ingin menghapus 1 barang berikut dari Master Data gudang aktif? (Tersimpan di Riwayat Aktivitas sebagai soft delete)</p>' +
       '<div class="inline-alert warn" style="margin:0">' +
       '<strong>' + esc(target.nama || '-') + '</strong><br/>' +
       'SKU: <span class="mono">' + esc(target.sku || '-') + '</span> · Barcode: <span class="mono">' + esc(target.barcode || '-') + '</span>' +
@@ -1281,7 +1406,7 @@ export function renderMasterImpor(root, d) {
       function () {
         var latest = curData();
         var curItem = (latest.master || [])[idx];
-        if (!curItem || normSku(curItem.sku) !== normSku(target.sku) || normBarcode(curItem.barcode) !== normBarcode(target.barcode)) {
+        if (!curItem || isRecordDeleted(curItem) || normSku(curItem.sku) !== normSku(target.sku) || normBarcode(curItem.barcode) !== normBarcode(target.barcode)) {
           showToast('Daftar Master berubah, silakan pilih ulang item', 'warn');
           renderApp();
           return;
@@ -1292,11 +1417,18 @@ export function renderMasterImpor(root, d) {
           renderApp();
           return;
         }
-        latest.master.splice(idx, 1);
-        if (appState.masterEditIdx !== null) {
-          if (appState.masterEditIdx === idx) appState.masterEditIdx = null;
-          else if (appState.masterEditIdx > idx) appState.masterEditIdx -= 1;
-        }
+        var beforeSnap = Object.assign({}, curItem);
+        stampSoftDeleteMetadata(curItem);
+        if (appState.masterEditIdx === idx) appState.masterEditIdx = null;
+        recordAuditEvent(latest, {
+          module: 'MASTER_BARANG',
+          action: 'SOFT_DELETE',
+          entityId: String(curItem.id || curItem.sku || idx),
+          entityLabel: (curItem.sku || '') + ' · ' + (curItem.nama || ''),
+          summary: 'Hapus (soft delete) 1 Master Barang: ' + (curItem.nama || curItem.sku),
+          before: beforeSnap,
+          after: curItem
+        });
         try {
           writeWarehouseData(appState.W.cur, latest);
           showToast('Item "' + (curItem.nama || curItem.sku || curItem.barcode) + '" dihapus dari Master Data', 'ok');
@@ -1309,8 +1441,19 @@ export function renderMasterImpor(root, d) {
     );
   });
 
-  // Delegated actions for Master Lokasi table (Edit & Delete single item)
+  // Delegated actions for Master Lokasi table (Detail, Edit & Delete single item)
   byId('lokasi-table-body')?.addEventListener('click', function (e) {
+    var detailBtn = (e.target as Element | null)?.closest('[data-detail-lokasi-idx]');
+    if (detailBtn) {
+      var detailIdx = Number(detailBtn.getAttribute('data-detail-lokasi-idx'));
+      var locVal = lokasiList[detailIdx];
+      if (locVal !== undefined) {
+        var curMeta = (d.lokasiMeta && d.lokasiMeta[locVal]) || {};
+        openTransactionDetailModal(Object.assign({ id: locVal, lok: locVal }, curMeta), { title: 'Detail Lokasi: ' + locVal, moduleLabel: 'MASTER LOKASI' });
+      }
+      return;
+    }
+
     var editBtn = (e.target as Element | null)?.closest('[data-edit-lokasi-idx]');
     if (editBtn) {
       var editIdx = Number(editBtn.getAttribute('data-edit-lokasi-idx'));
@@ -1364,11 +1507,24 @@ export function renderMasterImpor(root, d) {
           renderApp();
           return;
         }
+        var normDeletedLoc = normLoc(curLoc);
+        if (!latest.lokasiMeta || typeof latest.lokasiMeta !== 'object') latest.lokasiMeta = {};
+        var deletedMeta = stampSoftDeleteMetadata(Object.assign({ id: normDeletedLoc, lok: normDeletedLoc }, latest.lokasiMeta[normDeletedLoc] || {}));
+        latest.lokasiMeta[normDeletedLoc] = deletedMeta;
         latest.lokasi.splice(idx, 1);
         if (appState.lokasiEditIdx !== null) {
           if (appState.lokasiEditIdx === idx) appState.lokasiEditIdx = null;
           else if (appState.lokasiEditIdx > idx) appState.lokasiEditIdx -= 1;
         }
+        recordAuditEvent(latest, {
+          module: 'MASTER_LOKASI',
+          action: 'SOFT_DELETE',
+          entityId: normDeletedLoc,
+          entityLabel: normDeletedLoc,
+          summary: 'Hapus (soft delete) 1 Master Lokasi: ' + normDeletedLoc,
+          before: { lok: normDeletedLoc },
+          after: deletedMeta
+        });
         try {
           writeWarehouseData(appState.W.cur, latest);
           showToast('Lokasi "' + curLoc + '" berhasil dihapus', 'ok');
@@ -1418,29 +1574,46 @@ export function renderMasterImpor(root, d) {
       var sku = normSku(cols[2]);
       var nama = String(cols[3] || '').trim();
       var qty = parseQty(cols[4]);
-      if (lok && sku) items.push({ lok: lok, barcode: bc, sku: sku, nama: nama, qty: qty });
+      if (lok && sku) items.push(stampCreateMetadata({ lok: lok, barcode: bc, sku: sku, nama: nama, qty: qty }));
     });
     if (items.length === 0) { showToast('Tidak ada baris Stok Awal yang valid', 'warn'); return; }
     var dNow = curData();
+    var prevCount = (dNow.opening || []).length;
     dNow.opening = items;
+    recordAuditEvent(dNow, {
+      module: 'STOK_AWAL',
+      action: 'BULK_UPLOAD',
+      entityId: 'opening_' + Date.now().toString(36),
+      entityLabel: items.length + ' baris Stok Awal',
+      summary: 'Terapkan ' + items.length + ' baris Stok Awal (menggantikan ' + prevCount + ' baris lama)',
+      before: { count: prevCount },
+      after: { count: items.length }
+    });
     writeWarehouseData(appState.W.cur, dNow);
     showToast(items.length + ' baris Stok Awal disimpan', 'ok');
     renderApp();
   });
 
   byId('copy-master-btn').addEventListener('click', function () {
-    openCopyTSV('Salin Master Barang', ['Barcode', 'SKU', 'Nama Produk', 'Kategori'], d.master.map(function (m) {
-      return [m.barcode, m.sku, m.nama, inferProductCategory(m.nama, m.kategori)];
+    var activeM = filterActiveRecords(d.master);
+    openCopyTSV('Salin Master Barang', ['Barcode', 'SKU', 'Nama Produk', 'Kategori', 'Dibuat (WIB)', 'Dibuat Oleh', 'Diubah (WIB)'], activeM.map(function (m) {
+      return [m.barcode, m.sku, m.nama, inferProductCategory(m.nama, m.kategori), getRecordTxTimestamp(m), getRecordCreator(m), getRecordUpdatedTimestamp(m)];
     }));
   });
 
   byId('copy-lokasi-btn').addEventListener('click', function () {
-    openCopyTSV('Salin Master Lokasi', ['Lokasi'], d.lokasi.map(function (l) { return [l]; }));
+    openCopyTSV('Salin Master Lokasi', ['Lokasi', 'Dibuat (WIB)', 'Dibuat Oleh', 'Diubah (WIB)'], d.lokasi.map(function (l) {
+      var m = (d.lokasiMeta && d.lokasiMeta[l]) || {};
+      return [l, getRecordTxTimestamp(m), getRecordCreator(m), getRecordUpdatedTimestamp(m)];
+    }));
   });
 
   byId('copy-supplier-btn').addEventListener('click', function () {
     var sups = getAllSuppliers(curData());
-    openCopyTSV('Salin Master Supplier', ['Supplier'], sups.map(function (s) { return [s]; }));
+    openCopyTSV('Salin Master Supplier', ['Supplier', 'Dibuat (WIB)', 'Dibuat Oleh'], sups.map(function (s) {
+      var m = (d.supplierMeta && d.supplierMeta[normalizeSupplierName(s)]) || {};
+      return [s, getRecordTxTimestamp(m), getRecordCreator(m)];
+    }));
   });
 
   var formSupplier = byId('form-supplier-item');
@@ -1455,6 +1628,14 @@ export function renderMasterImpor(root, d) {
         if (inp) inp.focus();
         return;
       }
+      recordAuditEvent(latest, {
+        module: 'MASTER_SUPPLIER',
+        action: 'CREATE',
+        entityId: res.supplier,
+        entityLabel: res.supplier,
+        summary: 'Tambah supplier baru: ' + res.supplier,
+        after: { supplier: res.supplier }
+      });
       try {
         writeWarehouseData(appState.W.cur, latest);
         showToast('Supplier "' + res.supplier + '" berhasil ditambahkan', 'ok');
@@ -1477,10 +1658,10 @@ export function renderMasterImpor(root, d) {
       var normTarget = normalizeSupplierName(targetSup);
       var refCount = 0;
       (dNow.masuk || []).forEach(function (r) {
-        if (normalizeSupplierName(r && r.supplier) === normTarget) refCount++;
+        if (!isRecordDeleted(r) && normalizeSupplierName(r && r.supplier) === normTarget) refCount++;
       });
       (dNow.inboundRegister || []).forEach(function (r) {
-        if (normalizeSupplierName(r && r.supplier) === normTarget) refCount++;
+        if (!isRecordDeleted(r) && normalizeSupplierName(r && r.supplier) === normTarget) refCount++;
       });
       var usageNote = refCount > 0
         ? '<p class="muted" style="margin:8px 0 0;font-size:12.5px">Catatan: Supplier ini tercatat di ' + fmtNum(refCount) + ' data riwayat transaksi/antrean, namun akan dihapus dari daftar pilihan kustom.</p>'
@@ -1498,6 +1679,14 @@ export function renderMasterImpor(root, d) {
             renderApp();
             return;
           }
+          recordAuditEvent(latest, {
+            module: 'MASTER_SUPPLIER',
+            action: 'SOFT_DELETE',
+            entityId: res.supplier,
+            entityLabel: res.supplier,
+            summary: 'Hapus supplier kustom: ' + res.supplier,
+            before: { supplier: res.supplier }
+          });
           try {
             writeWarehouseData(appState.W.cur, latest);
             showToast('Supplier "' + res.supplier + '" berhasil dihapus', 'ok');
@@ -1778,6 +1967,7 @@ export function renderPengaturan(root, d) {
 
   if (appState.settingsTab === 'tools') {
     var tools = [
+      { id: 'audit', title: 'Riwayat Aktivitas (Audit Trail)', desc: 'Lacak seluruh aktivitas input, edit, soft delete, & perubahan stok berstempel waktu WIB.' },
       { id: 'cyclecount', title: 'Cycle Count & Audit', desc: 'Rekap selisih stok per lokasi, nilai persentase akurasi, dan unduh CSV server.' },
       { id: 'defect', title: 'Barang Defect / Retur', desc: 'Catat barang rusak, penyok, atau karantina agar terpisah dari stok layak jual.' },
       { id: 'expire', title: 'Monitor Expire & FEFO', desc: 'Pantau batch mendekati kedaluwarsa dan terapkan prioritas pengeluaran FEFO.' },
@@ -1872,11 +2062,21 @@ export function renderPengaturan(root, d) {
   byId('form-cfg').addEventListener('submit', function (e) {
     e.preventDefault();
     var dNow = curData();
+    var beforeCfg = { cutoff: dNow.cutoff, min: dNow.min, mode: dNow.mode, cover: dNow.cover, expMonths: dNow.expMonths };
     dNow.cutoff = parseDate(byId('cfg-cutoff').value) || defaultCutoffISO();
     dNow.min = Math.max(0, Number(byId('cfg-min').value || 0));
     dNow.mode = byId('cfg-mode').value === 'all' ? 'all' : 'mut';
     dNow.cover = Math.max(1, Number(byId('cfg-cover').value || 7));
     dNow.expMonths = Math.max(1, Number(byId('cfg-exp-months').value || 7));
+    recordAuditEvent(dNow, {
+      module: 'PENGATURAN',
+      action: 'UPDATE_SETTINGS',
+      entityId: appState.W.cur,
+      entityLabel: getWhMeta(appState.W.cur).nama,
+      summary: 'Perbarui parameter gudang ' + getWhMeta(appState.W.cur).nama,
+      before: beforeCfg,
+      after: { cutoff: dNow.cutoff, min: dNow.min, mode: dNow.mode, cover: dNow.cover, expMonths: dNow.expMonths }
+    });
     writeWarehouseData(appState.W.cur, dNow);
     showToast('Pengaturan disimpan', 'ok');
     renderApp();
@@ -1931,7 +2131,15 @@ export function renderPengaturan(root, d) {
             saveRegistry(true);
             appState.W.list.forEach(function (w) {
               if (obj.warehouses[w.id]) {
-                writeWarehouseData(w.id, Object.assign(defaultWhData(), obj.warehouses[w.id]));
+                var restoredD = Object.assign(defaultWhData(), obj.warehouses[w.id]);
+                recordAuditEvent(restoredD, {
+                  module: 'PENGATURAN',
+                  action: 'RESTORE_JSON',
+                  entityId: w.id,
+                  entityLabel: w.nama || w.id,
+                  summary: 'Pulihkan cadangan JSON multi-gudang ke ' + (w.nama || w.id)
+                });
+                writeWarehouseData(w.id, restoredD);
               }
             });
             closeTextModal();
@@ -1939,6 +2147,13 @@ export function renderPengaturan(root, d) {
             renderApp();
           } else if (obj && (Array.isArray(obj.master) || Array.isArray(obj.masuk) || Array.isArray(obj.keluar) || Array.isArray(obj.opening))) {
             var merged = Object.assign(defaultWhData(), obj);
+            recordAuditEvent(merged, {
+              module: 'PENGATURAN',
+              action: 'RESTORE_JSON',
+              entityId: appState.W.cur,
+              entityLabel: getWhMeta(appState.W.cur).nama,
+              summary: 'Pulihkan cadangan JSON satu gudang ke ' + getWhMeta(appState.W.cur).nama
+            });
             writeWarehouseData(appState.W.cur, merged);
             closeTextModal();
             showToast('Cadangan satu gudang dipulihkan ke ' + getWhMeta(appState.W.cur).nama, 'ok');
@@ -1960,7 +2175,15 @@ export function renderPengaturan(root, d) {
         'Muat Data Contoh (Development)',
         '<p style="margin:0">Data gudang aktif (<strong>' + esc(getWhMeta(appState.W.cur).nama) + '</strong>) akan diganti dengan data contoh. Lanjutkan?</p>',
         function () {
-          writeWarehouseData(appState.W.cur, buildSampleData());
+          var sampleD = buildSampleData();
+          recordAuditEvent(sampleD, {
+            module: 'PENGATURAN',
+            action: 'SEED_DEV',
+            entityId: appState.W.cur,
+            entityLabel: getWhMeta(appState.W.cur).nama,
+            summary: 'Muat data contoh development'
+          });
+          writeWarehouseData(appState.W.cur, sampleD);
           showToast('Data contoh berhasil dimuat', 'ok');
           renderApp();
         },
@@ -1974,7 +2197,17 @@ export function renderPengaturan(root, d) {
       'Reset Gudang Aktif',
       '<p style="margin:0">Seluruh data Master, Lokasi, Stok Awal, dan Transaksi di <strong>' + esc(getWhMeta(appState.W.cur).nama) + '</strong> akan dikosongkan. Tindakan ini tidak dapat dibatalkan.</p>',
       function () {
-        writeWarehouseData(appState.W.cur, defaultWhData());
+        var prevLogs = Array.isArray(curData().auditLogs) ? curData().auditLogs.slice(-100) : [];
+        var fresh = defaultWhData();
+        fresh.auditLogs = prevLogs;
+        recordAuditEvent(fresh, {
+          module: 'PENGATURAN',
+          action: 'RESET_GUDANG',
+          entityId: appState.W.cur,
+          entityLabel: getWhMeta(appState.W.cur).nama,
+          summary: 'Reset data gudang ' + getWhMeta(appState.W.cur).nama + ' menjadi kosong'
+        });
+        writeWarehouseData(appState.W.cur, fresh);
         showToast('Gudang aktif telah direset', 'ok');
         renderApp();
       },

@@ -1,9 +1,23 @@
+import {
+  filterActiveRecords,
+  formatLegacyOrWibTimestamp,
+  formatWibDateTime,
+  getCurrentActorName,
+  getRecordCreator,
+  getRecordTxTimestamp,
+  getRecordUpdatedTimestamp,
+  isRecordDeleted,
+  recordAuditEvent,
+  stampCreateMetadata,
+  stampSoftDeleteMetadata,
+  stampUpdateMetadata,
+} from '../core/auditTimestamp.ts';
 import { buildCycleCountCSV, computeCycleSessionMetrics, downloadCSVFile, formatIndoDateUpper } from '../core/cycleCountEngine.ts';
 import { computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku } from '../core/stockEngine.ts';
 import { curData, getWhMeta, saveRegistry, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { openCameraScanner, playBeep } from '../services/scannerService.ts';
 import { appState, renderApp } from '../state/store.ts';
-import { closeTextModal, confirmDialog, openCopyTSV, openTextModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
+import { closeTextModal, confirmDialog, openCopyTSV, openTextModal, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { addDaysISO, buildMasterLookups, esc, fmtNum, inferProductCategory, normBarcode, normLoc, normSku, parseDate, parseQty, resolveProductCategory, todayISO, uid } from '../utils/format.ts';
 import { byId, qsa, targetEl } from '../utils/dom.ts';
 
@@ -21,7 +35,8 @@ let cycleSelectedSkus = new Set();
 let cycleScanAutoInc = false;
 
 export function renderCycleCount(root, d, an) {
-  var sessions = (d.cycleCounts || []).slice().sort(function (a, b) {
+  var activeMaster = filterActiveRecords(d.master);
+  var sessions = filterActiveRecords(d.cycleCounts).slice().sort(function (a, b) {
     return String(b.tgl || '').localeCompare(String(a.tgl || ''));
   });
   var today = todayISO();
@@ -30,10 +45,10 @@ export function renderCycleCount(root, d, an) {
     cycleSelectedSessionId = todayS ? todayS.id : (sessions[0] ? sessions[0].id : '');
   }
   var activeSession = sessions.find(function (s) { return s.id === cycleSelectedSessionId; }) || null;
-  var metrics = activeSession ? computeCycleSessionMetrics(activeSession, d.cycleCounts) : null;
+  var metrics = activeSession ? computeCycleSessionMetrics(activeSession, sessions) : null;
   var overview = an.cycleOverview || { trend: [], byPetugas: [], topDiffSkus: [] };
   var whMeta = getWhMeta(appState.W.cur);
-  var masterLookups = buildMasterLookups(d.master);
+  var masterLookups = buildMasterLookups(activeMaster);
 
   var skuLocHintMap = Object.create(null);
   an.rows.forEach(function (r) {
@@ -44,7 +59,7 @@ export function renderCycleCount(root, d, an) {
   });
 
   var catalogMap = Object.create(null);
-  (d.master || []).forEach(function (m) {
+  activeMaster.forEach(function (m) {
     var s = normSku(m.sku);
     if (!s) return;
     if (!catalogMap[s]) {
@@ -81,23 +96,33 @@ export function renderCycleCount(root, d, an) {
     var dt = parseDate(targetDate) || todayISO();
     var dNow = curData();
     dNow.cycleCounts = Array.isArray(dNow.cycleCounts) ? dNow.cycleCounts : [];
-    var existing = dNow.cycleCounts.find(function (s) { return s.tgl === dt; });
+    var existing = dNow.cycleCounts.find(function (s) { return !isRecordDeleted(s) && s.tgl === dt; });
     if (existing) {
       cycleSelectedSessionId = existing.id;
       return existing;
     }
-    var created = {
+    var actorName = getCurrentActorName(appState.W.user);
+    var created = stampCreateMetadata({
       id: 'cc_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
       tgl: dt,
       judul: (opts && opts.judul) || 'Cycle Count Harian',
       status: 'AKTIF',
       blindCount: false,
-      createdBy: appState.W.user,
-      createdAt: new Date().toISOString(),
+      createdBy: actorName,
+      createdAt: formatWibDateTime(),
       closedAt: '',
       items: []
-    };
+    }, { actor: actorName });
     dNow.cycleCounts.unshift(created);
+    recordAuditEvent(dNow, {
+      module: 'CYCLE_COUNT',
+      action: 'CREATE_SESSION',
+      entityId: created.id,
+      entityLabel: 'Sesi ' + dt,
+      summary: 'Membuat sesi Cycle Count tanggal ' + dt,
+      before: null,
+      after: created
+    });
     writeWarehouseData(appState.W.cur, dNow);
     cycleSelectedSessionId = created.id;
     return created;
@@ -236,11 +261,11 @@ export function renderCycleCount(root, d, an) {
         '</div>';
 
       html += '<div class="table-wrap"><table><thead><tr>' +
-        '<th>SKU</th><th>Nama Produk</th><th>Petugas</th><th class="right">Stok WMS</th><th class="right">Stok Fisik</th><th class="right">Selisih Hari Ini</th><th class="right">Selisih Sebelumnya</th><th>Status</th><th class="right">Aksi</th>' +
+        '<th>SKU</th><th>Nama Produk</th><th>Waktu (WIB)</th><th>Petugas</th><th>Dibuat Oleh</th><th class="right">Stok WMS</th><th class="right">Stok Fisik</th><th class="right">Selisih Hari Ini</th><th class="right">Selisih Sebelumnya</th><th>Status</th><th class="right">Aksi</th>' +
         '</tr></thead><tbody>';
 
       if (filteredAdminRows.length === 0) {
-        html += '<tr><td colspan="9" class="muted" style="text-align:center;padding:24px">' +
+        html += '<tr><td colspan="11" class="muted" style="text-align:center;padding:24px">' +
           (metrics.totalItems === 0 ? 'Belum ada produk di jadwal ini. Klik "+ Tambah Produk" untuk menentukan produk yang mau di-cycle count.' : 'Tidak ada baris yang cocok dengan pencarian.') +
           '</td></tr>';
       } else {
@@ -252,17 +277,22 @@ export function renderCycleCount(root, d, an) {
             : (r.selisihTotal === 0
               ? '<span class="badge badge-ok">Sesuai</span>'
               : '<span class="badge badge-warn">Selisih ' + (r.selisihTotal > 0 ? '+' : '') + fmtNum(r.selisihTotal) + '</span>');
-          var whoLabel = r.countedBy ? (r.countedBy + (r.countedAt ? ' · ' + r.countedAt : '')) : (r.assignedTo || 'Semua Petugas');
+          var countTs = r.countedAt ? formatLegacyOrWibTimestamp(r.countedAt, activeSession.tgl) : getRecordTxTimestamp(r);
+          var updTs = getRecordUpdatedTimestamp(r);
+          var whoLabel = r.countedBy ? ('Hitung: ' + r.countedBy) : (r.assignedTo || 'Semua Petugas');
           html += '<tr class="' + (isNewSku ? 'cc-row-new' : '') + '">' +
             '<td class="mono">' + esc(r.sku) + '</td>' +
             '<td><div><strong>' + esc(r.nama || '-') + '</strong></div>' + (r.catatan ? '<div class="muted" style="font-size:11.5px">' + esc(r.catatan) + '</div>' : '') + '</td>' +
+            '<td class="ts-cell">' + esc(countTs) + (updTs && updTs !== '-' && updTs !== countTs ? '<div class="muted" style="font-size:11px">Ubah: ' + esc(updTs) + '</div>' : '') + '</td>' +
             '<td>' + esc(whoLabel) + '</td>' +
+            '<td>' + esc(getRecordCreator(r)) + '</td>' +
             '<td class="right num">' + fmtNum(r.stokWms) + '</td>' +
             '<td class="right num">' + (r.counted ? '<strong>' + fmtNum(r.stokFisik) + '</strong>' : '<span class="muted">-</span>') + '</td>' +
             '<td class="right num ' + (hasDiffToday ? 'cc-diff-cell' : '') + '">' + (r.counted ? fmtNum(r.selisihHariIni) : '<span class="muted">-</span>') + '</td>' +
             '<td class="right num">' + (r.selisihSebelumnya !== null ? fmtNum(r.selisihSebelumnya) : '<span class="muted">-</span>') + '</td>' +
             '<td>' + statusBadge + '</td>' +
             '<td class="right" style="white-space:nowrap">' +
+            '<button type="button" class="btn btn-sm" data-cc-detail="' + esc(r.id) + '">Detail</button> ' +
             '<button type="button" class="btn btn-sm" data-cc-edit="' + esc(r.id) + '">Edit</button> ' +
             '<button type="button" class="btn btn-danger btn-sm" data-cc-del="' + esc(r.id) + '">Hapus</button>' +
             '</td></tr>';
@@ -270,7 +300,7 @@ export function renderCycleCount(root, d, an) {
       }
       html += '</tbody></table></div></div>';
     } else if (cycleAdminTab === 'pilih') {
-      var scheduledSet = new Set((activeSession.items || []).map(function (it) { return normSku(it.sku); }));
+      var scheduledSet = new Set((activeSession.items || []).filter(function (it) { return !isRecordDeleted(it); }).map(function (it) { return normSku(it.sku); }));
       var pickCats = Array.from(new Set(catalogList.map(function (c) { return c.kategori; }))).sort();
       var pq = cyclePickerSearch.trim().toUpperCase();
       var filteredCatalog = catalogList.filter(function (c) {
@@ -538,14 +568,17 @@ export function renderCycleCount(root, d, an) {
     var sIdx = (dNow.cycleCounts || []).findIndex(function (s) { return s.id === activeSession.id; });
     if (sIdx < 0) return;
     var sess = dNow.cycleCounts[sIdx];
-    var existingSkus = new Set((sess.items || []).map(function (it) { return normSku(it.sku); }));
+    sess.items = Array.isArray(sess.items) ? sess.items : [];
+    var existingSkus = new Set(sess.items.filter(function (it) { return !isRecordDeleted(it); }).map(function (it) { return normSku(it.sku); }));
     var added = 0;
+    var activeM = filterActiveRecords(dNow.master);
+    var actorName = getCurrentActorName(appState.W.user);
     skuArray.forEach(function (sku) {
       var ns = normSku(sku);
       if (!ns || existingSkus.has(ns)) return;
       var catItem = catalogMap[ns];
-      var masterItem = catItem || findMasterBySku(dNow.master, ns);
-      sess.items.push({
+      var masterItem = catItem || findMasterBySku(activeM, ns);
+      var newItem = stampCreateMetadata({
         id: uid(),
         sku: ns,
         barcode: masterItem ? normBarcode(masterItem.barcode) : '',
@@ -559,10 +592,23 @@ export function renderCycleCount(root, d, an) {
         countedBy: '',
         countedAt: '',
         catatan: ''
-      });
+      }, { actor: actorName });
+      sess.items.push(newItem);
       existingSkus.add(ns);
       added += 1;
     });
+    if (added > 0) {
+      stampUpdateMetadata(sess, sess, { actor: actorName });
+      recordAuditEvent(dNow, {
+        module: 'CYCLE_COUNT',
+        action: 'UPDATE_SCHEDULE',
+        entityId: sess.id,
+        entityLabel: 'Jadwal ' + sess.tgl,
+        summary: 'Menambahkan ' + added + ' SKU ke jadwal Cycle Count ' + sess.tgl,
+        before: null,
+        after: { tgl: sess.tgl, added: added, assignPetugas: assignPetugas || 'Semua Petugas' }
+      });
+    }
     writeWarehouseData(appState.W.cur, dNow);
     cycleSelectedSkus.clear();
     if (added > 0) showToast(added + ' SKU ditambahkan ke jadwal Cycle Count ' + sess.tgl, 'ok');
@@ -620,9 +666,21 @@ export function renderCycleCount(root, d, an) {
         var dNow = curData();
         var idx = dNow.cycleCounts.findIndex(function (s) { return s.id === activeSession.id; });
         if (idx >= 0) {
-          dNow.cycleCounts[idx].blindCount = !!targetEl(e).checked;
+          var prevBlind = !!dNow.cycleCounts[idx].blindCount;
+          var nextBlind = !!targetEl(e).checked;
+          dNow.cycleCounts[idx].blindCount = nextBlind;
+          stampUpdateMetadata(dNow.cycleCounts[idx], dNow.cycleCounts[idx]);
+          recordAuditEvent(dNow, {
+            module: 'CYCLE_COUNT',
+            action: 'UPDATE',
+            entityId: activeSession.id,
+            entityLabel: 'Sesi ' + activeSession.tgl,
+            summary: (nextBlind ? 'Mengaktifkan' : 'Menonaktifkan') + ' Mode Hitung Buta Cycle Count ' + activeSession.tgl,
+            before: { blindCount: prevBlind },
+            after: { blindCount: nextBlind }
+          });
           writeWarehouseData(appState.W.cur, dNow);
-          showToast(targetEl(e).checked ? 'Mode Hitung Buta diaktifkan untuk petugas' : 'Stok WMS ditampilkan ke petugas', 'ok');
+          showToast(nextBlind ? 'Mode Hitung Buta diaktifkan untuk petugas' : 'Stok WMS ditampilkan ke petugas', 'ok');
         }
       });
 
@@ -633,13 +691,27 @@ export function renderCycleCount(root, d, an) {
         if (idx < 0) return;
         var updated = 0;
         dNow.cycleCounts[idx].items.forEach(function (it) {
+          if (isRecordDeleted(it)) return;
           var ns = normSku(it.sku);
           var liveQty = anNow.skuMap[ns] ? Number(anNow.skuMap[ns].qty || 0) : 0;
           if (it.stokWms !== liveQty) {
             it.stokWms = liveQty;
+            stampUpdateMetadata(it, it);
             updated += 1;
           }
         });
+        if (updated > 0) {
+          stampUpdateMetadata(dNow.cycleCounts[idx], dNow.cycleCounts[idx]);
+          recordAuditEvent(dNow, {
+            module: 'CYCLE_COUNT',
+            action: 'REFRESH_WMS',
+            entityId: activeSession.id,
+            entityLabel: 'Sesi ' + activeSession.tgl,
+            summary: 'Menyegarkan Stok WMS Cycle Count ' + activeSession.tgl + ' (' + updated + ' SKU diperbarui)',
+            before: null,
+            after: { updatedSkus: updated }
+          });
+        }
         writeWarehouseData(appState.W.cur, dNow);
         showToast('Stok WMS disegarkan (' + updated + ' SKU diperbarui)', 'ok');
         renderApp();
@@ -654,9 +726,20 @@ export function renderCycleCount(root, d, an) {
         var dNow = curData();
         var idx = dNow.cycleCounts.findIndex(function (s) { return s.id === activeSession.id; });
         if (idx < 0) return;
-        var nextSt = dNow.cycleCounts[idx].status === 'SELESAI' ? 'AKTIF' : 'SELESAI';
+        var prevSt = dNow.cycleCounts[idx].status || 'AKTIF';
+        var nextSt = prevSt === 'SELESAI' ? 'AKTIF' : 'SELESAI';
         dNow.cycleCounts[idx].status = nextSt;
-        dNow.cycleCounts[idx].closedAt = nextSt === 'SELESAI' ? new Date().toISOString() : '';
+        dNow.cycleCounts[idx].closedAt = nextSt === 'SELESAI' ? formatWibDateTime() : '';
+        stampUpdateMetadata(dNow.cycleCounts[idx], dNow.cycleCounts[idx]);
+        recordAuditEvent(dNow, {
+          module: 'CYCLE_COUNT',
+          action: nextSt === 'SELESAI' ? 'CLOSE_SESSION' : 'REOPEN_SESSION',
+          entityId: activeSession.id,
+          entityLabel: 'Sesi ' + activeSession.tgl,
+          summary: (nextSt === 'SELESAI' ? 'Menutup' : 'Membuka kembali') + ' sesi Cycle Count ' + activeSession.tgl,
+          before: { status: prevSt },
+          after: { status: nextSt, closedAt: dNow.cycleCounts[idx].closedAt }
+        });
         writeWarehouseData(appState.W.cur, dNow);
         showToast('Status sesi diubah menjadi ' + nextSt, 'ok');
         renderApp();
@@ -676,6 +759,7 @@ export function renderCycleCount(root, d, an) {
             var dNow = curData();
             var anNow = computeWarehouseAnalysis(dNow);
             var countAdj = 0;
+            var actorName = getCurrentActorName(appState.W.user);
             diffItems.forEach(function (it) {
               var ns = normSku(it.sku);
               var liveQty = anNow.skuMap[ns] ? Number(anNow.skuMap[ns].qty || 0) : 0;
@@ -685,18 +769,51 @@ export function renderCycleCount(root, d, an) {
                 anNow.rows.find(function (r) { return normSku(r.sku) === ns; });
               var lokTarget = firstLocRow ? firstLocRow.lok : defaultLoc;
               if (adj > 0) {
-                dNow.masuk.push({
+                var inRow = stampCreateMetadata({
                   id: uid(), tgl: activeSession.tgl, barcode: it.barcode || '', sku: ns, nama: it.nama || '',
-                  lok: lokTarget, qty: adj, ket: 'OPNAME CYCLE COUNT', by: appState.W.user, n: 1
+                  lok: lokTarget, qty: adj, ket: 'OPNAME CYCLE COUNT', by: actorName, n: 1
+                }, { actor: actorName });
+                dNow.masuk.push(inRow);
+                recordAuditEvent(dNow, {
+                  module: 'BARANG_MASUK',
+                  action: 'ADJUST_OPNAME',
+                  entityId: inRow.id,
+                  entityLabel: (it.nama || ns) + ' @ ' + lokTarget,
+                  summary: 'Opname Cycle Count (+' + adj + ' PCS) untuk ' + ns,
+                  before: { stokWms: liveQty, sku: ns, lok: lokTarget },
+                  after: inRow
                 });
               } else {
-                dNow.keluar.push({
+                var outRow = stampCreateMetadata({
                   id: uid(), tgl: activeSession.tgl, barcode: it.barcode || '', sku: ns, nama: it.nama || '',
-                  lok: lokTarget, qty: Math.abs(adj), ket: 'OPNAME CYCLE COUNT', by: appState.W.user, n: 1
+                  lok: lokTarget, qty: Math.abs(adj), ket: 'OPNAME CYCLE COUNT', by: actorName, n: 1
+                }, { actor: actorName });
+                dNow.keluar.push(outRow);
+                recordAuditEvent(dNow, {
+                  module: 'BARANG_KELUAR',
+                  action: 'ADJUST_OPNAME',
+                  entityId: outRow.id,
+                  entityLabel: (it.nama || ns) + ' @ ' + lokTarget,
+                  summary: 'Opname Cycle Count (' + adj + ' PCS) untuk ' + ns,
+                  before: { stokWms: liveQty, sku: ns, lok: lokTarget },
+                  after: outRow
                 });
               }
               countAdj += 1;
             });
+            if (countAdj > 0) {
+              var sTarget = (dNow.cycleCounts || []).find(function (s) { return s.id === activeSession.id; });
+              if (sTarget) stampUpdateMetadata(sTarget, sTarget, { actor: actorName });
+              recordAuditEvent(dNow, {
+                module: 'CYCLE_COUNT',
+                action: 'ADJUST_OPNAME',
+                entityId: activeSession.id,
+                entityLabel: 'Opname Cycle Count ' + activeSession.tgl,
+                summary: 'Menerapkan ' + countAdj + ' penyesuaian opname WMS dari sesi Cycle Count ' + activeSession.tgl,
+                before: null,
+                after: { adjustedCount: countAdj, tgl: activeSession.tgl }
+              });
+            }
             writeWarehouseData(appState.W.cur, dNow);
             if (countAdj > 0) showToast(countAdj + ' penyesuaian opname WMS diterapkan', 'ok');
             else showToast('Stok WMS saat ini sudah sama dengan stok fisik', 'ok');
@@ -709,17 +826,51 @@ export function renderCycleCount(root, d, an) {
       byId('cc-delete-session-btn').addEventListener('click', function () {
         confirmDialog(
           'Hapus Sesi Cycle Count',
-          '<p style="margin:0">Yakin ingin menghapus seluruh jadwal &amp; hasil hitung sesi <strong>' + esc(activeSession.tgl) + '</strong>?</p>',
+          '<p style="margin:0">Yakin ingin menghapus seluruh jadwal &amp; hasil hitung sesi <strong>' + esc(activeSession.tgl) + '</strong>? Catatan dapat dipulihkan lewat Riwayat Aktivitas.</p>',
           function () {
             var dNow = curData();
-            dNow.cycleCounts = (dNow.cycleCounts || []).filter(function (s) { return s.id !== activeSession.id; });
+            var targetSess = (dNow.cycleCounts || []).find(function (s) { return s.id === activeSession.id; });
+            if (targetSess) {
+              var beforeSnap = Object.assign({}, targetSess);
+              stampSoftDeleteMetadata(targetSess);
+              recordAuditEvent(dNow, {
+                module: 'CYCLE_COUNT',
+                action: 'SOFT_DELETE',
+                entityId: targetSess.id,
+                entityLabel: 'Sesi ' + targetSess.tgl,
+                summary: 'Menghapus sesi Cycle Count ' + targetSess.tgl,
+                before: beforeSnap,
+                after: targetSess
+              });
+            }
             writeWarehouseData(appState.W.cur, dNow);
             cycleSelectedSessionId = '';
-            showToast('Sesi cycle count dihapus', 'ok');
+            showToast('Sesi cycle count dihapus (soft delete)', 'ok');
             renderApp();
           },
           true
         );
+      });
+
+      root.querySelectorAll('[data-cc-detail]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          var itemId = b.getAttribute('data-cc-detail');
+          var rowObj = metrics.rows.find(function (r) { return r.id === itemId; });
+          if (!rowObj) return;
+          openTransactionDetailModal(rowObj, {
+            title: 'Detail Cycle Count SKU ' + rowObj.sku,
+            moduleLabel: 'CYCLE COUNT HARIAN',
+            extraFields: [
+              { label: 'Sesi Tanggal', value: String(activeSession.tgl || '-'), mono: true },
+              { label: 'Petugas Ditugaskan', value: String(rowObj.assignedTo || 'Semua Petugas') },
+              { label: 'Petugas Hitung', value: String(rowObj.countedBy || '-') },
+              { label: 'Waktu Hitung (WIB)', value: rowObj.countedAt ? formatLegacyOrWibTimestamp(rowObj.countedAt, activeSession.tgl) : '-', mono: true },
+              { label: 'Stok WMS', value: fmtNum(rowObj.stokWms) + ' PCS', mono: true },
+              { label: 'Stok Fisik', value: rowObj.counted ? (fmtNum(rowObj.stokFisik) + ' PCS') : '-', mono: true },
+              { label: 'Selisih Hari Ini', value: rowObj.counted ? (fmtNum(rowObj.selisihHariIni) + ' PCS') : '-', mono: true }
+            ]
+          });
+        });
       });
 
       root.querySelectorAll('[data-cc-del]').forEach(function (b) {
@@ -728,7 +879,21 @@ export function renderCycleCount(root, d, an) {
           var dNow = curData();
           var idx = dNow.cycleCounts.findIndex(function (s) { return s.id === activeSession.id; });
           if (idx >= 0) {
-            dNow.cycleCounts[idx].items = dNow.cycleCounts[idx].items.filter(function (it) { return it.id !== itemId; });
+            var targetItem = (dNow.cycleCounts[idx].items || []).find(function (it) { return it.id === itemId; });
+            if (targetItem) {
+              var beforeSnap = Object.assign({}, targetItem);
+              stampSoftDeleteMetadata(targetItem);
+              stampUpdateMetadata(dNow.cycleCounts[idx], dNow.cycleCounts[idx]);
+              recordAuditEvent(dNow, {
+                module: 'CYCLE_COUNT',
+                action: 'SOFT_DELETE',
+                entityId: targetItem.id || targetItem.sku,
+                entityLabel: (targetItem.nama || targetItem.sku) + ' (' + activeSession.tgl + ')',
+                summary: 'Menghapus SKU ' + targetItem.sku + ' dari jadwal Cycle Count ' + activeSession.tgl,
+                before: beforeSnap,
+                after: targetItem
+              });
+            }
             writeWarehouseData(appState.W.cur, dNow);
             showToast('Produk dihapus dari jadwal sesi ini', 'ok');
             renderApp();
@@ -758,17 +923,31 @@ export function renderCycleCount(root, d, an) {
               if (sIdx < 0) return;
               var item = dNow.cycleCounts[sIdx].items.find(function (it) { return it.id === itemId; });
               if (!item) return;
+              var beforeSnap = Object.assign({}, item);
+
               if (fisRaw === '') {
                 item.stokFisik = null;
                 item.status = 'MENUNGGU';
+                item.countedAt = '';
               } else {
                 item.stokFisik = parseQty(fisRaw);
                 item.status = 'TERVERIFIKASI';
-                item.countedBy = petugasNew || appState.W.user;
-                item.countedAt = new Date().toTimeString().slice(0, 5);
+                item.countedBy = petugasNew || getCurrentActorName(appState.W.user);
+                item.countedAt = formatWibDateTime();
               }
               if (petugasNew) item.assignedTo = petugasNew;
               item.catatan = catNew;
+              stampUpdateMetadata(item, beforeSnap);
+              stampUpdateMetadata(dNow.cycleCounts[sIdx], dNow.cycleCounts[sIdx]);
+              recordAuditEvent(dNow, {
+                module: 'CYCLE_COUNT',
+                action: 'UPDATE',
+                entityId: item.id || item.sku,
+                entityLabel: (item.nama || item.sku) + ' (' + activeSession.tgl + ')',
+                summary: 'Mengubah hasil hitung Cycle Count SKU ' + item.sku,
+                before: beforeSnap,
+                after: item
+              });
               writeWarehouseData(appState.W.cur, dNow);
               closeTextModal();
               showToast('Data cycle count SKU ' + item.sku + ' diperbarui', 'ok');
@@ -860,7 +1039,7 @@ export function renderCycleCount(root, d, an) {
             var tokens = raw.split(/[\r\n,;\t\s]+/).map(function (t) { return t.trim(); }).filter(Boolean);
             var picked = [];
             tokens.forEach(function (tok) {
-              var mf = findMasterByBarcode(d.master, tok) || findMasterBySku(d.master, tok);
+              var mf = findMasterByBarcode(activeMaster, tok) || findMasterBySku(activeMaster, tok);
               if (mf) picked.push(normSku(mf.sku));
               else if (catalogMap[normSku(tok)]) picked.push(normSku(tok));
             });
@@ -887,7 +1066,7 @@ export function renderCycleCount(root, d, an) {
           } else if (preset === 'prevdiff') {
             var prevSess = sessions.find(function (s) { return s.id !== activeSession.id && s.tgl < activeSession.tgl; });
             if (prevSess) {
-              var pm = computeCycleSessionMetrics(prevSess, d.cycleCounts);
+              var pm = computeCycleSessionMetrics(prevSess, sessions);
               pm.rows.forEach(function (r) {
                 if (r.counted && r.selisihTotal !== 0) picked.push(normSku(r.sku));
               });
@@ -896,7 +1075,7 @@ export function renderCycleCount(root, d, an) {
             var start30 = addDaysISO(todayISO(), -29);
             var cut = d.cutoff || '';
             var outMap = Object.create(null);
-            (d.keluar || []).forEach(function (r) {
+            filterActiveRecords(d.keluar).forEach(function (r) {
               if (!r.tgl || r.tgl < start30 || (cut && r.tgl < cut)) return;
               var s = normSku(r.sku);
               if (s) outMap[s] = (outMap[s] || 0) + Number(r.qty || 0);
@@ -979,13 +1158,26 @@ export function renderCycleCount(root, d, an) {
       var dNow = curData();
       var sIdx = dNow.cycleCounts.findIndex(function (s) { return s.id === activeSession.id; });
       if (sIdx < 0) return;
-      var item = dNow.cycleCounts[sIdx].items.find(function (it) { return it.id === itemId; });
+      var item = dNow.cycleCounts[sIdx].items.find(function (it) { return it.id === itemId && !isRecordDeleted(it); });
       if (!item) return;
+      var beforeSnap = Object.assign({}, item);
+      var actorName = getCurrentActorName(appState.W.user);
       item.stokFisik = qty;
       item.status = 'TERHITUNG';
-      item.countedBy = appState.W.user;
-      item.countedAt = new Date().toTimeString().slice(0, 5);
+      item.countedBy = actorName;
+      item.countedAt = formatWibDateTime();
       item.catatan = noteVal;
+      stampUpdateMetadata(item, beforeSnap, { actor: actorName });
+      stampUpdateMetadata(dNow.cycleCounts[sIdx], dNow.cycleCounts[sIdx], { actor: actorName });
+      recordAuditEvent(dNow, {
+        module: 'CYCLE_COUNT',
+        action: 'COUNT',
+        entityId: item.id || item.sku,
+        entityLabel: (item.nama || item.sku) + ' (' + activeSession.tgl + ')',
+        summary: 'Hitung fisik Cycle Count SKU ' + item.sku + ' = ' + qty + ' PCS (WMS: ' + item.stokWms + ')',
+        before: beforeSnap,
+        after: item
+      });
       writeWarehouseData(appState.W.cur, dNow);
       playBeep(true);
       showToast('Tersimpan: ' + (item.nama || item.sku) + ' = ' + fmtNum(qty) + ' PCS', 'ok');
@@ -1035,7 +1227,7 @@ export function renderCycleCount(root, d, an) {
     function handleCycleScan(rawCode) {
       var bc = normBarcode(rawCode);
       if (!bc) return;
-      var mf = findMasterByBarcode(d.master, bc) || findMasterBySku(d.master, bc);
+      var mf = findMasterByBarcode(activeMaster, bc) || findMasterBySku(activeMaster, bc);
       var skuTarget = mf ? normSku(mf.sku) : normSku(bc);
       var cards = qsa<HTMLElement>(root, '[data-cc-card-sku]');
       var targetCard = cards.find(function (el) {

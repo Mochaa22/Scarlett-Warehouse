@@ -1,3 +1,4 @@
+import { filterActiveRecords, getRecordUpdatedTimestamp, getRecordUpdater, isRecordDeleted, parseWibDateTimeToMs } from './auditTimestamp.ts';
 import { computeCycleAccuracyOverview, computeCycleSessionMetrics, getMasukInboundMatch, isMasukAncanthoDone } from './cycleCountEngine.ts';
 import { buildMasterLookups, classifyExpiry, fmtNum, normBarcode, normLoc, normSku, parseDate, parseExpDate, resolveProductCategory, stockKey, todayISO } from '../utils/format.ts';
 
@@ -6,7 +7,7 @@ export function findMasterByBarcode(master, bc) {
   var nb = normBarcode(bc);
   if (!nb) return null;
   for (var i = 0; i < master.length; i++) {
-    if (normBarcode(master[i].barcode) === nb) return master[i];
+    if (!isRecordDeleted(master[i]) && normBarcode(master[i].barcode) === nb) return master[i];
   }
   return null;
 }
@@ -15,7 +16,7 @@ export function findMasterBySku(master, sku) {
   var ns = normSku(sku);
   if (!ns) return null;
   for (var i = 0; i < master.length; i++) {
-    if (normSku(master[i].sku) === ns) return master[i];
+    if (!isRecordDeleted(master[i]) && normSku(master[i].sku) === ns) return master[i];
   }
   return null;
 }
@@ -25,7 +26,7 @@ export function computeStockForMode(d: any, forceMode?: string) {
   var cutoff = d.cutoff || '';
   var map = Object.create(null);
 
-  function addQty(lok, barcode, sku, nama, delta) {
+  function addQty(lok, barcode, sku, nama, delta, sourceRec?: any) {
     var l = normLoc(lok);
     var s = normSku(sku);
     var b = normBarcode(barcode);
@@ -38,55 +39,76 @@ export function computeStockForMode(d: any, forceMode?: string) {
         barcode: b,
         sku: s,
         nama: String(nama || '').trim(),
-        qty: 0
+        qty: 0,
+        lastAtMs: 0,
+        lastAtWib: '',
+        lastBy: ''
       };
     } else {
       if (!map[k].barcode && b) map[k].barcode = b;
       if (!map[k].nama && nama) map[k].nama = String(nama).trim();
     }
     map[k].qty += Number(delta || 0);
+    if (sourceRec && typeof sourceRec === 'object') {
+      var candMs = parseWibDateTimeToMs(sourceRec.updated_at || sourceRec.tx_at || sourceRec.created_at || sourceRec.tgl || '');
+      if (candMs >= (map[k].lastAtMs || 0)) {
+        var updWib = getRecordUpdatedTimestamp(sourceRec);
+        if (updWib && updWib !== '-') {
+          map[k].lastAtMs = candMs;
+          map[k].lastAtWib = updWib;
+          var updBy = getRecordUpdater(sourceRec);
+          if (updBy && updBy !== '-') map[k].lastBy = updBy;
+        }
+      }
+    }
   }
 
+  var activeAllstock = filterActiveRecords(d.allstock);
+  var activeOpening = filterActiveRecords(d.opening);
+  var activeMasuk = filterActiveRecords(d.masuk);
+  var activeKeluar = filterActiveRecords(d.keluar);
+  var activePindah = filterActiveRecords(d.pindah);
+
   if (mode === 'all') {
-    (d.allstock || []).forEach(function (r) {
-      addQty(r.lok, r.barcode, r.sku, r.nama, r.qty);
+    activeAllstock.forEach(function (r) {
+      addQty(r.lok, r.barcode, r.sku, r.nama, r.qty, r);
     });
-    (d.masuk || []).forEach(function (r) {
+    activeMasuk.forEach(function (r) {
       if (r.n === 1 && r.tgl && (!cutoff || r.tgl >= cutoff)) {
-        addQty(r.lok, r.barcode, r.sku, r.nama, r.qty);
+        addQty(r.lok, r.barcode, r.sku, r.nama, r.qty, r);
       }
     });
-    (d.keluar || []).forEach(function (r) {
+    activeKeluar.forEach(function (r) {
       if (r.n === 1 && r.tgl && (!cutoff || r.tgl >= cutoff)) {
-        addQty(r.lok, r.barcode, r.sku, r.nama, -Math.abs(Number(r.qty || 0)));
+        addQty(r.lok, r.barcode, r.sku, r.nama, -Math.abs(Number(r.qty || 0)), r);
       }
     });
-    (d.pindah || []).forEach(function (r) {
+    activePindah.forEach(function (r) {
       if (r.n === 1 && r.tgl && (!cutoff || r.tgl >= cutoff)) {
         var q = Math.abs(Number(r.qty || 0));
-        addQty(r.dari, r.barcode, r.sku, r.nama, -q);
-        addQty(r.ke, r.barcode, r.sku, r.nama, q);
+        addQty(r.dari, r.barcode, r.sku, r.nama, -q, r);
+        addQty(r.ke, r.barcode, r.sku, r.nama, q, r);
       }
     });
   } else {
-    (d.opening || []).forEach(function (r) {
-      addQty(r.lok, r.barcode, r.sku, r.nama, r.qty);
+    activeOpening.forEach(function (r) {
+      addQty(r.lok, r.barcode, r.sku, r.nama, r.qty, r);
     });
-    (d.masuk || []).forEach(function (r) {
+    activeMasuk.forEach(function (r) {
       if (r.tgl && (!cutoff || r.tgl >= cutoff)) {
-        addQty(r.lok, r.barcode, r.sku, r.nama, r.qty);
+        addQty(r.lok, r.barcode, r.sku, r.nama, r.qty, r);
       }
     });
-    (d.keluar || []).forEach(function (r) {
+    activeKeluar.forEach(function (r) {
       if (r.tgl && (!cutoff || r.tgl >= cutoff)) {
-        addQty(r.lok, r.barcode, r.sku, r.nama, -Math.abs(Number(r.qty || 0)));
+        addQty(r.lok, r.barcode, r.sku, r.nama, -Math.abs(Number(r.qty || 0)), r);
       }
     });
-    (d.pindah || []).forEach(function (r) {
+    activePindah.forEach(function (r) {
       if (r.tgl && (!cutoff || r.tgl >= cutoff)) {
         var q = Math.abs(Number(r.qty || 0));
-        addQty(r.dari, r.barcode, r.sku, r.nama, -q);
-        addQty(r.ke, r.barcode, r.sku, r.nama, q);
+        addQty(r.dari, r.barcode, r.sku, r.nama, -q, r);
+        addQty(r.ke, r.barcode, r.sku, r.nama, q, r);
       }
     });
   }
@@ -152,10 +174,15 @@ export function computeWarehouseAnalysis(d) {
       minusList.push(r);
     }
     if (!skuMap[r.sku]) {
-      skuMap[r.sku] = { sku: r.sku, barcode: r.barcode, nama: r.nama, kategori: r.kategori, qty: 0 };
+      skuMap[r.sku] = { sku: r.sku, barcode: r.barcode, nama: r.nama, kategori: r.kategori, qty: 0, lastAtMs: 0, lastAtWib: '', lastBy: '' };
     }
     skuMap[r.sku].qty += r.qty;
     if (!skuMap[r.sku].nama && r.nama) skuMap[r.sku].nama = r.nama;
+    if ((r.lastAtMs || 0) >= (skuMap[r.sku].lastAtMs || 0) && r.lastAtWib) {
+      skuMap[r.sku].lastAtMs = r.lastAtMs;
+      skuMap[r.sku].lastAtWib = r.lastAtWib;
+      skuMap[r.sku].lastBy = r.lastBy || skuMap[r.sku].lastBy || '';
+    }
   });
 
   var occupiedMasterLocations = 0;
@@ -211,52 +238,57 @@ export function computeWarehouseAnalysis(d) {
     return a.kategori.localeCompare(b.kategori);
   });
 
+  var activeMasuk = filterActiveRecords(d.masuk);
+  var activeKeluar = filterActiveRecords(d.keluar);
+  var activePindah = filterActiveRecords(d.pindah);
+  var activeMaster = filterActiveRecords(d.master);
+
   var masukToday = 0;
   var keluarToday = 0;
   var histCount = 0;
-  (d.masuk || []).forEach(function (r) {
+  activeMasuk.forEach(function (r) {
     if (r.tgl === today) masukToday += Number(r.qty || 0);
     if (d.cutoff && r.tgl && r.tgl < d.cutoff) histCount++;
   });
-  (d.keluar || []).forEach(function (r) {
+  activeKeluar.forEach(function (r) {
     if (r.tgl === today) keluarToday += Number(r.qty || 0);
     if (d.cutoff && r.tgl && r.tgl < d.cutoff) histCount++;
   });
-  (d.pindah || []).forEach(function (r) {
+  activePindah.forEach(function (r) {
     if (d.cutoff && r.tgl && r.tgl < d.cutoff) histCount++;
   });
 
   var keluarBermasalah = [];
-  (d.keluar || []).forEach(function (r) {
+  activeKeluar.forEach(function (r) {
     var v = validateKeluarItem(r, d, stockMap, false);
     if (!v.ok) keluarBermasalah.push({ row: r, status: v });
   });
 
   var badLocTx = [];
-  (d.masuk || []).forEach(function (r) {
+  activeMasuk.forEach(function (r) {
     var l = normLoc(r.lok);
     if (!l || !locSet.has(l)) badLocTx.push({ jenis: 'Masuk', tgl: r.tgl, lok: r.lok || '(Kosong)', sku: r.sku, qty: r.qty });
   });
-  (d.keluar || []).forEach(function (r) {
+  activeKeluar.forEach(function (r) {
     var l = normLoc(r.lok);
     if (!l || !locSet.has(l)) badLocTx.push({ jenis: 'Keluar', tgl: r.tgl, lok: r.lok || '(Kosong)', sku: r.sku, qty: r.qty });
   });
-  (d.pindah || []).forEach(function (r) {
+  activePindah.forEach(function (r) {
     var d1 = normLoc(r.dari);
     var d2 = normLoc(r.ke);
     if (!d1 || !locSet.has(d1)) badLocTx.push({ jenis: 'Pindah (Dari)', tgl: r.tgl, lok: r.dari || '(Kosong)', sku: r.sku, qty: r.qty });
     if (!d2 || !locSet.has(d2)) badLocTx.push({ jenis: 'Pindah (Ke)', tgl: r.tgl, lok: r.ke || '(Kosong)', sku: r.sku, qty: r.qty });
   });
 
-  var masterBcSet = new Set((d.master || []).map(function (m) { return normBarcode(m.barcode); }).filter(Boolean));
+  var masterBcSet = new Set(activeMaster.map(function (m) { return normBarcode(m.barcode); }).filter(Boolean));
   var unknownMasukBc = [];
-  (d.masuk || []).forEach(function (r) {
+  activeMasuk.forEach(function (r) {
     var b = normBarcode(r.barcode);
     if (b && !masterBcSet.has(b)) unknownMasukBc.push(r);
   });
 
   var bcCount = Object.create(null);
-  (d.master || []).forEach(function (m) {
+  activeMaster.forEach(function (m) {
     var b = normBarcode(m.barcode);
     if (!b) return;
     if (!bcCount[b]) bcCount[b] = [];
@@ -277,7 +309,7 @@ export function computeWarehouseAnalysis(d) {
   var expAlertPcs = 0;
   var skuExpMap = Object.create(null);
 
-  (d.batches || []).forEach(function (b) {
+  filterActiveRecords(d.batches).forEach(function (b) {
     if (!b || b.status === 'HABIS' || !(Number(b.qty || 0) > 0)) return;
     var expIso = parseExpDate(b.exp);
     var info = classifyExpiry(expIso, expMonths);
@@ -309,18 +341,18 @@ export function computeWarehouseAnalysis(d) {
     return a.expInfo.daysLeft - b.expInfo.daysLeft;
   });
 
-  var defectRows = (d.defect || []).slice();
+  var defectRows = filterActiveRecords(d.defect).slice();
   var defectActive = defectRows.filter(function (x) { return (x.status || 'KARANTINA') === 'KARANTINA'; });
   var defectActivePcs = defectActive.reduce(function (s, x) { return s + Number(x.qty || 0); }, 0);
 
   var perluCek = keluarBermasalah.length + minusList.length + badLocTx.length + unknownMasukBc.length + dupBarcodes.length;
 
-  var ccList = Array.isArray(d.cycleCounts) ? d.cycleCounts : [];
+  var ccList = filterActiveRecords(d.cycleCounts);
   var latestCc = ccList.slice().sort(function (a, b) { return String(b.tgl || '').localeCompare(String(a.tgl || '')); })[0] || null;
   var latestCcMetrics = latestCc ? computeCycleSessionMetrics(latestCc, ccList) : null;
   var ccTodaySession = ccList.find(function (s) { return s.tgl === today; }) || null;
   var ccTodayMetrics = ccTodaySession ? computeCycleSessionMetrics(ccTodaySession, ccList) : null;
-  var masukPendingRows = (d.masuk || []).filter(function (r) { return !isMasukAncanthoDone(r); });
+  var masukPendingRows = activeMasuk.filter(function (r) { return !isMasukAncanthoDone(r); });
   var masukPending = masukPendingRows.length;
   var masukPendingPcs = 0;
   var inboundMatched = 0;
@@ -333,8 +365,8 @@ export function computeWarehouseAnalysis(d) {
     else if (im.hasInbound) inboundMismatch += 1;
     else inboundUnfilled += 1;
   });
-  var keluarPending = (d.keluar || []).filter(function (r) { return !isMasukAncanthoDone(r); }).length;
-  var pindahTodayRows = (d.pindah || []).filter(function (r) { return r.tgl === today; });
+  var keluarPending = activeKeluar.filter(function (r) { return !isMasukAncanthoDone(r); }).length;
+  var pindahTodayRows = activePindah.filter(function (r) { return r.tgl === today; });
   var pindahTodayCount = pindahTodayRows.length;
   var pindahTodayQty = pindahTodayRows.reduce(function (s, r) { return s + Number(r.qty || 0); }, 0);
 
@@ -419,7 +451,7 @@ export function buildFefoLocationSuggestions(sku, barcode, d, an) {
       if (!b.exp) return -1;
       return a.exp.localeCompare(b.exp);
     });
-    var masukExpRows = (d.masuk || []).filter(function (m) {
+    var masukExpRows = filterActiveRecords(d.masuk).filter(function (m) {
       if (!m || !m.exp) return false;
       if (normLoc(m.lok) !== normLoc(r.lok)) return false;
       if (wantBc && normBarcode(m.barcode) === wantBc) return true;

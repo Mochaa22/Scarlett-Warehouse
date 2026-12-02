@@ -55,6 +55,9 @@ export interface WarehouseDataCloud {
   batches: Array<Record<string, unknown>>;
   cycleCounts: Array<Record<string, unknown>>;
   inboundRegister: Array<Record<string, unknown>>;
+  auditLogs?: Array<Record<string, unknown>>;
+  lokasiMeta?: Record<string, Record<string, unknown>>;
+  supplierMeta?: Record<string, Record<string, unknown>>;
   cutoff: string;
   min: number;
   mode: 'mut' | 'all';
@@ -129,6 +132,66 @@ function sanitizeDocId(raw: unknown, prefix = 'id'): string {
     return cleaned;
   }
   return `${prefix}_${fnv1aHex(s || String(Date.now()))}`;
+}
+
+function pullWibMetaFields(src: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  const txAt = clampStr(src.tx_at, 32);
+  const createdAtWib = clampStr(src.created_at_wib ?? src.created_at, 32);
+  const createdBy = clampStr(src.created_by, 120);
+  const updatedAtWib = clampStr(src.updated_at_wib ?? src.updated_at, 32);
+  const updatedBy = clampStr(src.updated_by, 120);
+  const deletedAtWib = clampStr(src.deleted_at_wib ?? src.deleted_at, 32);
+  const deletedBy = clampStr(src.deleted_by, 120);
+
+  if (txAt) out.tx_at = txAt;
+  if (createdAtWib) out.created_at = createdAtWib;
+  if (createdBy) out.created_by = createdBy;
+  if (updatedAtWib) out.updated_at = updatedAtWib;
+  if (updatedBy) out.updated_by = updatedBy;
+  if (deletedAtWib) out.deleted_at = deletedAtWib;
+  if (deletedBy) out.deleted_by = deletedBy;
+  return out;
+}
+
+function assignWibMetaProps(docObj: DocumentData, src: Record<string, unknown> | null | undefined): void {
+  if (!src || typeof src !== 'object') return;
+  const txAt = clampStr(src.tx_at, 32);
+  const createdAtWib = clampStr(src.created_at, 32);
+  const createdBy = clampStr(src.created_by, 120);
+  const updatedAtWib = clampStr(src.updated_at, 32);
+  const updatedBy = clampStr(src.updated_by, 120);
+  const deletedAtWib = clampStr(src.deleted_at, 32);
+  const deletedBy = clampStr(src.deleted_by, 120);
+
+  if (txAt) docObj.tx_at = txAt;
+  if (createdAtWib) docObj.created_at_wib = createdAtWib;
+  if (createdBy) docObj.created_by = createdBy;
+  if (updatedAtWib) docObj.updated_at_wib = updatedAtWib;
+  if (updatedBy) docObj.updated_by = updatedBy;
+  if (deletedAtWib) docObj.deleted_at_wib = deletedAtWib;
+  if (deletedBy) docObj.deleted_by = deletedBy;
+}
+
+function boundedJsonString(val: unknown, maxLen = 20000): string {
+  if (!val) return '';
+  try {
+    const raw = JSON.stringify(val);
+    if (raw.length <= maxLen) return raw;
+    return JSON.stringify({ _truncated: true, preview: raw.slice(0, maxLen - 64) });
+  } catch {
+    return '';
+  }
+}
+
+function safeParseJsonObj(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
 }
 
 function fnv1aHex(input: string): string {
@@ -684,8 +747,8 @@ export async function verifyFirestorePin(
 
 // === PULL SNAPSHOT FROM FIRESTORE ===
 function emptyWarehouseData(): WarehouseDataCloud {
-  const d = new Date();
-  const cutoff = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
+  const d = new Date(Date.now() + 7 * 60 * 60 * 1000);
+  const cutoff = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-01`;
   return {
     master: [],
     lokasi: [],
@@ -699,6 +762,9 @@ function emptyWarehouseData(): WarehouseDataCloud {
     batches: [],
     cycleCounts: [],
     inboundRegister: [],
+    auditLogs: [],
+    lokasiMeta: {},
+    supplierMeta: {},
     cutoff,
     min: 10,
     mode: 'mut',
@@ -751,6 +817,7 @@ export async function pullAllWarehousesFromFirestore(): Promise<CloudWarehouseSn
         defectDocs,
         ccDocs,
         inbDocs,
+        auditDocs,
       ] = await Promise.all([
         queryTenantDocs(collection(db, 'warehouses', wid, 'catalog'), `warehouses/${wid}/catalog`),
         queryTenantDocs(collection(db, 'warehouses', wid, 'transactions'), `warehouses/${wid}/transactions`),
@@ -758,16 +825,19 @@ export async function pullAllWarehousesFromFirestore(): Promise<CloudWarehouseSn
         queryTenantDocs(collection(db, 'warehouses', wid, 'defects'), `warehouses/${wid}/defects`),
         queryTenantDocs(collection(db, 'warehouses', wid, 'cycleCounts'), `warehouses/${wid}/cycleCounts`),
         queryTenantDocs(collection(db, 'warehouses', wid, 'inboundRegister'), `warehouses/${wid}/inboundRegister`),
+        queryTenantDocs(collection(db, 'warehouses', wid, 'auditLogs'), `warehouses/${wid}/auditLogs`).catch(() => []),
       ]);
 
       catalogDocs.forEach((docSnap) => {
         const c = docSnap.data();
         const kind = String(c.kind || '');
+        const wibMeta = pullWibMetaFields(c);
         if (kind === 'master') {
           const item: Record<string, unknown> = {
             barcode: String(c.barcode || ''),
             sku: String(c.sku || ''),
             nama: String(c.nama || ''),
+            ...wibMeta,
           };
           if (c.kategori) item.kategori = String(c.kategori);
           catalogIdCache.set(`master:${catalogIdentityKey('master', item)}`, docSnap.id);
@@ -776,13 +846,23 @@ export async function pullAllWarehousesFromFirestore(): Promise<CloudWarehouseSn
           const lokStr = String(c.lok || '').trim();
           if (lokStr) {
             catalogIdCache.set(`lokasi:${lokStr.toUpperCase()}`, docSnap.id);
-            wd.lokasi.push(lokStr);
+            if (!wibMeta.deleted_at) {
+              wd.lokasi.push(lokStr);
+            }
+            if (Object.keys(wibMeta).length > 0 && wd.lokasiMeta) {
+              wd.lokasiMeta[lokStr] = wibMeta;
+            }
           }
         } else if (kind === 'supplier') {
           const supStr = String(c.nama || '').trim();
           if (supStr) {
             catalogIdCache.set(`supplier:${supStr.toUpperCase()}`, docSnap.id);
-            wd.suppliers.push(supStr);
+            if (!wibMeta.deleted_at) {
+              wd.suppliers.push(supStr);
+            }
+            if (Object.keys(wibMeta).length > 0 && wd.supplierMeta) {
+              wd.supplierMeta[supStr] = wibMeta;
+            }
           }
         } else if (kind === 'opening' || kind === 'allstock') {
           const item = {
@@ -791,6 +871,7 @@ export async function pullAllWarehousesFromFirestore(): Promise<CloudWarehouseSn
             sku: String(c.sku || ''),
             nama: String(c.nama || ''),
             qty: toFiniteNumber(c.qty, 0),
+            ...wibMeta,
           };
           catalogIdCache.set(`${kind}:${catalogIdentityKey(kind, item)}`, docSnap.id);
           wd[kind].push(item);
@@ -823,6 +904,7 @@ export async function pullAllWarehousesFromFirestore(): Promise<CloudWarehouseSn
           ancanthoBy: String(t.ancanthoBy || ''),
           ancanthoKet: String(t.ancanthoKet || ''),
           ancanthoAt: String(t.ancanthoAt || ''),
+          ...pullWibMetaFields(t),
         };
         if (t.supplier) base.supplier = String(t.supplier);
         const driverName = String(t.driver_name || t.driver || '');
@@ -863,6 +945,7 @@ export async function pullAllWarehousesFromFirestore(): Promise<CloudWarehouseSn
           status: String(b.status || 'AKTIF'),
           ket: String(b.ket || ''),
           by: String(b.by || ''),
+          ...pullWibMetaFields(b),
         });
       });
 
@@ -882,6 +965,7 @@ export async function pullAllWarehousesFromFirestore(): Promise<CloudWarehouseSn
           status: String(df.status || 'KARANTINA'),
           tindakLanjut: String(df.tindakLanjut || ''),
           resolvedAt: String(df.resolvedAt || ''),
+          ...pullWibMetaFields(df),
         };
         if (df.sumber) rec.sumber = String(df.sumber);
         if (df.batch) rec.batch = String(df.batch);
@@ -918,8 +1002,10 @@ export async function pullAllWarehousesFromFirestore(): Promise<CloudWarehouseSn
               countedAt: String(l.countedAt || ''),
               catatan: String(l.notes || ''),
               status: String(l.status || 'MENUNGGU'),
+              ...pullWibMetaFields(l),
             };
           });
+          const sessMeta = pullWibMetaFields(s);
           return {
             id: sessDoc.id,
             tgl: String(s.tgl || ''),
@@ -927,11 +1013,12 @@ export async function pullAllWarehousesFromFirestore(): Promise<CloudWarehouseSn
             status: String(s.status || 'AKTIF'),
             blindCount: Boolean(s.blindCount),
             createdBy: String(s.createdBy || ''),
-            createdAt: String(s.createdAtStr || ''),
             closedAt: String(s.closedAt || ''),
             picAdmin: String(s.picAdmin || ''),
             picField: String(s.picField || ''),
             notes: String(s.notes || ''),
+            ...sessMeta,
+            createdAt: String(s.createdAtStr || sessMeta.created_at || ''),
             items,
           };
         })
@@ -958,8 +1045,32 @@ export async function pullAllWarehousesFromFirestore(): Promise<CloudWarehouseSn
           nama: String(ib.nama || ''),
           exp: String(ib.exp || ''),
           qty: Math.max(0, toFiniteNumber(ib.qty, 0)),
+          ...pullWibMetaFields(ib),
         });
       });
+
+      const pulledLogs: Array<Record<string, unknown>> = [];
+      auditDocs.forEach((docSnap) => {
+        const a = docSnap.data();
+        pulledLogs.push({
+          id: docSnap.id,
+          warehouseId: String(a.warehouseId || wid),
+          module: String(a.module || ''),
+          action: String(a.action || ''),
+          entityId: String(a.entityId || ''),
+          entityLabel: String(a.entityLabel || ''),
+          summary: String(a.summary || ''),
+          actor: String(a.actor || ''),
+          role: String(a.role || 'stockkeeper'),
+          timestamp_wib: String(a.timestamp_wib || ''),
+          timestamp_ms: toFiniteNumber(a.timestamp_ms, 0),
+          source: a.source === 'server' ? 'server' : 'client',
+          before: safeParseJsonObj(a.beforeJson),
+          after: safeParseJsonObj(a.afterJson),
+        });
+      });
+      pulledLogs.sort((x, y) => toFiniteNumber(x.timestamp_ms, 0) - toFiniteNumber(y.timestamp_ms, 0));
+      wd.auditLogs = pulledLogs.slice(-1500);
 
       warehouses[wid] = wd;
     })
@@ -1055,12 +1166,14 @@ function serializeCatalogRecord(
   raw: unknown,
   uid: string,
   memberEmails: string[],
-  isUpdate: boolean
+  isUpdate: boolean,
+  whMetaMap?: Record<string, Record<string, unknown>>
 ): DocumentData {
   const path = `warehouses/${wid}/catalog/${itemId}`;
   const stamps = ownerAndTimestampsForPath(path, isUpdate, uid);
   if (kind === 'lokasi') {
-    return {
+    const lokStr = clampStr(raw, 128);
+    const docObj: DocumentData = {
       id: itemId,
       warehouseId: wid,
       ownerId: stamps.ownerId,
@@ -1069,22 +1182,25 @@ function serializeCatalogRecord(
       sku: '',
       nama: '',
       kategori: '',
-      lok: clampStr(raw, 128),
+      lok: lokStr,
       qty: 0,
       memberEmails,
       createdAt: stamps.createdAt,
       updatedAt: stamps.updatedAt,
     };
+    assignWibMetaProps(docObj, whMetaMap?.[lokStr]);
+    return docObj;
   }
   if (kind === 'supplier') {
-    return {
+    const supStr = clampStr(raw, 128);
+    const docObj: DocumentData = {
       id: itemId,
       warehouseId: wid,
       ownerId: stamps.ownerId,
       kind: 'supplier',
       barcode: '',
       sku: '',
-      nama: clampStr(raw, 128),
+      nama: supStr,
       kategori: '',
       lok: '',
       qty: 0,
@@ -1092,9 +1208,11 @@ function serializeCatalogRecord(
       createdAt: stamps.createdAt,
       updatedAt: stamps.updatedAt,
     };
+    assignWibMetaProps(docObj, whMetaMap?.[supStr]);
+    return docObj;
   }
   const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-  return {
+  const docObj: DocumentData = {
     id: itemId,
     warehouseId: wid,
     ownerId: stamps.ownerId,
@@ -1109,6 +1227,8 @@ function serializeCatalogRecord(
     createdAt: stamps.createdAt,
     updatedAt: stamps.updatedAt,
   };
+  assignWibMetaProps(docObj, r);
+  return docObj;
 }
 
 function serializeTransactionRecord(
@@ -1171,6 +1291,7 @@ function serializeTransactionRecord(
   if (r.pairId) docObj.pairId = clampStr(r.pairId, 128);
   if (r.partnerWhId) docObj.partnerWhId = clampStr(r.partnerWhId, 128);
   if (r.defectRefId) docObj.defectRefId = clampStr(r.defectRefId, 128);
+  assignWibMetaProps(docObj, r);
   return docObj;
 }
 
@@ -1189,7 +1310,7 @@ function serializeBatchRecord(
     rawStatus === 'KARANTINA' || rawStatus === 'SELESAI' || rawStatus === 'HABIS'
       ? rawStatus
       : 'AKTIF';
-  return {
+  const docObj: DocumentData = {
     id: batchId,
     warehouseId: wid,
     ownerId: stamps.ownerId,
@@ -1209,6 +1330,8 @@ function serializeBatchRecord(
     createdAt: stamps.createdAt,
     updatedAt: stamps.updatedAt,
   };
+  assignWibMetaProps(docObj, r);
+  return docObj;
 }
 
 function serializeDefectRecord(
@@ -1250,6 +1373,7 @@ function serializeDefectRecord(
   if (typeof r.potongStok === 'boolean') docObj.potongStok = r.potongStok;
   if (r.n !== undefined && r.n !== null) docObj.n = toFiniteNumber(r.n, 1);
   if (r.outId) docObj.outId = clampStr(r.outId, 128);
+  assignWibMetaProps(docObj, r);
   return docObj;
 }
 
@@ -1283,6 +1407,7 @@ function serializeCycleSessionRecord(
   if (r.closedAt) docObj.closedAt = clampStr(r.closedAt, 32);
   if (r.createdBy) docObj.createdBy = clampStr(r.createdBy, 120);
   if (r.createdAt) docObj.createdAtStr = clampStr(r.createdAt, 64);
+  assignWibMetaProps(docObj, r);
   return docObj;
 }
 
@@ -1325,6 +1450,7 @@ function serializeCycleLineRecord(
   };
   if (r.kategori) docObj.kategori = clampStr(r.kategori, 128);
   if (r.assignedTo) docObj.assignedTo = clampStr(r.assignedTo, 120);
+  assignWibMetaProps(docObj, r);
   return docObj;
 }
 
@@ -1341,7 +1467,7 @@ function serializeInboundRecord(
   const driverName = clampStr(r.driver_name ?? r.driver, 128);
   const vehiclePlate = clampStr(r.vehicle_plate_number ?? r.noPlat, 128);
   const poDelivery = clampStr(r.po_delivery_number, 128);
-  return {
+  const docObj: DocumentData = {
     id: entryId,
     warehouseId: wid,
     ownerId: stamps.ownerId,
@@ -1361,6 +1487,36 @@ function serializeInboundRecord(
     memberEmails,
     createdAt: stamps.createdAt,
     updatedAt: stamps.updatedAt,
+  };
+  assignWibMetaProps(docObj, r);
+  return docObj;
+}
+
+function serializeAuditLogRecord(
+  wid: string,
+  logId: string,
+  r: Record<string, unknown>,
+  uid: string,
+  memberEmails: string[]
+): DocumentData {
+  return {
+    id: logId,
+    warehouseId: wid,
+    ownerId: uid,
+    module: clampStr(r.module, 120),
+    action: clampStr(r.action, 64),
+    entityId: clampStr(r.entityId, 128),
+    entityLabel: clampStr(r.entityLabel, 256),
+    summary: clampStr(r.summary, 500),
+    actor: clampStr(r.actor, 120),
+    role: clampStr(r.role, 64) || 'stockkeeper',
+    timestamp_wib: clampStr(r.timestamp_wib, 32),
+    timestamp_ms: toFiniteNumber(r.timestamp_ms, Date.now()),
+    source: r.source === 'server' ? 'server' : 'client',
+    beforeJson: boundedJsonString(r.before, 20000),
+    afterJson: boundedJsonString(r.after, 20000),
+    memberEmails,
+    createdAt: serverTimestamp(),
   };
 }
 
@@ -1412,6 +1568,8 @@ function cycleSessionHeaderFingerprint(s: Record<string, unknown>): string {
     blindCount: Boolean(s.blindCount),
     createdBy: s.createdBy || '',
     createdAt: s.createdAt || '',
+    updatedAt: s.updated_at || '',
+    deletedAt: s.deleted_at || '',
     closedAt: s.closedAt || '',
     picAdmin: s.picAdmin || '',
     picField: s.picField || '',
@@ -1510,6 +1668,10 @@ export async function pushWarehouseSnapshotDiffToFirestore(
       const kind = arrKey === 'suppliers' ? 'supplier' : arrKey;
       const prevMap = mapCatalogArray(kind, prevWh?.[arrKey] || []);
       const nextMap = mapCatalogArray(kind, nextWh[arrKey] || []);
+      const prevMetaMapForKind =
+        arrKey === 'lokasi' ? prevWh?.lokasiMeta : arrKey === 'suppliers' ? prevWh?.supplierMeta : undefined;
+      const nextMetaMapForKind =
+        arrKey === 'lokasi' ? nextWh.lokasiMeta : arrKey === 'suppliers' ? nextWh.supplierMeta : undefined;
 
       prevMap.forEach((_v, itemId) => {
         if (!nextMap.has(itemId)) {
@@ -1520,11 +1682,26 @@ export async function pushWarehouseSnapshotDiffToFirestore(
       nextMap.forEach((nextVal, itemId) => {
         const prevVal = prevMap.get(itemId);
         const isUpdate = prevVal !== undefined && docOwnerCache.has(`warehouses/${wid}/catalog/${itemId}`);
-        if (!isUpdate || JSON.stringify(prevVal) !== JSON.stringify(nextVal)) {
+        const strKey = typeof nextVal === 'string' ? nextVal.trim() : '';
+        const metaChanged =
+          (arrKey === 'lokasi' || arrKey === 'suppliers') &&
+          strKey &&
+          JSON.stringify(prevMetaMapForKind?.[strKey] || null) !==
+            JSON.stringify(nextMetaMapForKind?.[strKey] || null);
+        if (!isUpdate || metaChanged || JSON.stringify(prevVal) !== JSON.stringify(nextVal)) {
           phase2SubOps.push({
             kind: 'set',
             path: `warehouses/${wid}/catalog/${itemId}`,
-            data: serializeCatalogRecord(wid, itemId, kind, nextVal, user.uid, memberEmails, isUpdate),
+            data: serializeCatalogRecord(
+              wid,
+              itemId,
+              kind,
+              nextVal,
+              user.uid,
+              memberEmails,
+              isUpdate,
+              nextMetaMapForKind
+            ),
           });
         }
       });
@@ -1681,6 +1858,21 @@ export async function pushWarehouseSnapshotDiffToFirestore(
         });
       });
     }
+
+    // Audit Logs (immutable append-only create for unseen IDs)
+    {
+      const prevLogMap = mapByIdArray(prevWh?.auditLogs || [], 'aud');
+      const nextLogMap = mapByIdArray(nextWh.auditLogs || [], 'aud');
+      nextLogMap.forEach((nextLog, logId) => {
+        if (!prevLogMap.has(logId) && !docOwnerCache.has(`warehouses/${wid}/auditLogs/${logId}`)) {
+          phase2SubOps.push({
+            kind: 'set',
+            path: `warehouses/${wid}/auditLogs/${logId}`,
+            data: serializeAuditLogRecord(wid, logId, nextLog, user.uid, memberEmails),
+          });
+        }
+      });
+    }
   });
 
   // Eksekusi berurutan agar parent doc (`warehouses/{wid}` & `cycleCounts/{sessionId}`) eksis sebelum child doc
@@ -1759,6 +1951,7 @@ export function subscribeFirestoreRealtime(
     attachCol(collection(db, 'warehouses', cleanId, 'defects'), `warehouses/${cleanId}/defects`);
     attachCol(collection(db, 'warehouses', cleanId, 'cycleCounts'), `warehouses/${cleanId}/cycleCounts`);
     attachCol(collection(db, 'warehouses', cleanId, 'inboundRegister'), `warehouses/${cleanId}/inboundRegister`);
+    attachCol(collection(db, 'warehouses', cleanId, 'auditLogs'), `warehouses/${cleanId}/auditLogs`);
   });
 
   if (initialFiredCount === 0) return;

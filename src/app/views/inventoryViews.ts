@@ -1,3 +1,4 @@
+import { filterActiveRecords } from '../core/auditTimestamp.ts';
 import { computeStockForMode, computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku } from '../core/stockEngine.ts';
 import { readWarehouseData, saveRegistry } from '../core/warehouseRegistry.ts';
 import { openCameraScanner } from '../services/scannerService.ts';
@@ -63,7 +64,9 @@ export function filterStokRowsGlobal(rows: any[], d: any, an: any, opts?: StokFi
       expText,
       String(qty),
       fmtNum(qty),
-      statusMeta.label
+      statusMeta.label,
+      String(r.lastAtWib || ''),
+      String(r.lastBy || '')
     ];
 
     return fields.some(function (f) {
@@ -85,11 +88,13 @@ export interface AllStockSkuRow {
   statusLabel: string;
   statusCls: string;
   isInvalidSku: boolean;
+  lastAtWib: string;
+  lastBy: string;
   locations: Array<{ lok: string; sku: string; nama: string; qty: number }>;
 }
 
 export function buildAllStockPerSkuRows(d: any, an: any): AllStockSkuRow[] {
-  var lookups = buildMasterLookups((d && d.master) || []);
+  var lookups = buildMasterLookups(filterActiveRecords((d && d.master) || []));
   var minThresh = Number((d && d.min) || 0);
   var groupMap: Record<string, {
     groupKey: string;
@@ -99,6 +104,9 @@ export function buildAllStockPerSkuRows(d: any, an: any): AllStockSkuRow[] {
     kategori: string;
     totalQty: number;
     isInvalidSku: boolean;
+    lastAtMs: number;
+    lastAtWib: string;
+    lastBy: string;
     locMap: Record<string, { lok: string; sku: string; nama: string; qty: number }>;
   }> = Object.create(null);
 
@@ -124,6 +132,9 @@ export function buildAllStockPerSkuRows(d: any, an: any): AllStockSkuRow[] {
         kategori: resolvedKat,
         totalQty: 0,
         isInvalidSku: !valid,
+        lastAtMs: 0,
+        lastAtWib: '',
+        lastBy: '',
         locMap: Object.create(null)
       };
     }
@@ -136,6 +147,11 @@ export function buildAllStockPerSkuRows(d: any, an: any): AllStockSkuRow[] {
     if (!grp.nama && resolvedNama) grp.nama = resolvedNama;
     if ((!grp.kategori || grp.kategori === 'Lainnya') && resolvedKat && resolvedKat !== 'Lainnya') {
       grp.kategori = resolvedKat;
+    }
+    if (r && r.lastAtWib && Number(r.lastAtMs || 0) >= grp.lastAtMs) {
+      grp.lastAtMs = Number(r.lastAtMs || 0);
+      grp.lastAtWib = String(r.lastAtWib);
+      if (r.lastBy) grp.lastBy = String(r.lastBy);
     }
 
     grp.totalQty += qty;
@@ -198,6 +214,8 @@ export function buildAllStockPerSkuRows(d: any, an: any): AllStockSkuRow[] {
       statusLabel: statusMeta.label,
       statusCls: statusMeta.badgeCls,
       isInvalidSku: grp.isInvalidSku,
+      lastAtWib: grp.lastAtWib || '-',
+      lastBy: grp.lastBy || '',
       locations: visibleLocs
     };
   });
@@ -220,7 +238,7 @@ export function filterAndSortAllStockSkuRows(
     if (statusFilter === 'minus' && !(row.totalQty < 0)) return false;
     if (!rawQuery) return true;
 
-    var fields = [row.sku, row.nama].concat(row.barcodes || []);
+    var fields = [row.sku, row.nama, row.lastAtWib, row.lastBy].concat(row.barcodes || []);
     return fields.some(function (f) {
       return String(f || '').toUpperCase().indexOf(rawQuery) >= 0;
     });
@@ -342,7 +360,7 @@ export function renderStok(root, d, an) {
 
       var buildSkuTbodyHtml = function (pageRows: AllStockSkuRow[], startOffset: number) {
         if (pageRows.length === 0) {
-          return '<tr><td colspan="8" class="muted" style="text-align:center;padding:28px">' +
+          return '<tr><td colspan="9" class="muted" style="text-align:center;padding:28px">' +
             (allSkuRows.length === 0 ? 'Belum ada data stok aktif di gudang ini.' : 'Tidak ada SKU yang cocok dengan pencarian atau filter.') +
             '</td></tr>';
         }
@@ -357,6 +375,7 @@ export function renderStok(root, d, an) {
             '<td class="right num"><strong>' + fmtNum(r.totalQty) + '</strong></td>' +
             '<td class="right num"><span class="badge badge-neutral">' + fmtNum(r.locationCount) + ' Lokasi</span></td>' +
             '<td>' + statusCell + '</td>' +
+            '<td class="mono ts-cell"><div>' + esc(r.lastAtWib || '-') + '</div>' + (r.lastBy ? '<div class="muted" style="font-size:11px">' + esc(r.lastBy) + '</div>' : '') + '</td>' +
             '<td class="right"><button type="button" class="btn btn-sm" data-sku-breakdown-key="' + esc(r.groupKey) + '">Detail</button></td>' +
             '</tr>';
         }).join('');
@@ -400,7 +419,7 @@ export function renderStok(root, d, an) {
         (appState.searchState.stokSku.trim() ? ' · Kata kunci: <strong>' + esc(appState.searchState.stokSku.trim()) + '</strong>' : '') +
         '</div>' +
         '<div class="table-wrap"><table><thead><tr>' +
-        '<th style="width:52px">No</th><th>SKU</th><th>Barcode</th><th>Nama Barang</th><th class="right">Total Stok</th><th class="right">Jumlah Lokasi</th><th>Status</th><th class="right">Detail</th>' +
+        '<th style="width:52px">No</th><th>SKU</th><th>Barcode</th><th>Nama Barang</th><th class="right">Total Stok</th><th class="right">Jumlah Lokasi</th><th>Status</th><th>Update Terakhir (WIB)</th><th class="right">Detail</th>' +
         '</tr></thead><tbody id="stok-sku-table-body">' +
         buildSkuTbodyHtml(skuPaged.pageItems, skuPaged.startNum > 0 ? skuPaged.startNum - 1 : 0) +
         '</tbody></table></div>' +
@@ -501,7 +520,8 @@ export function renderStok(root, d, an) {
         openCameraScanner(function (code) {
           var nb = normBarcode(code);
           var ns = normSku(code);
-          var m = findMasterByBarcode(d.master, nb) || findMasterBySku(d.master, ns);
+          var activeM = filterActiveRecords(d.master);
+          var m = findMasterByBarcode(activeM, nb) || findMasterBySku(activeM, ns);
           appState.searchState.stokSku = (m && (m.sku || m.barcode)) || code;
           appState.stokSkuPage = 1;
           renderApp();
@@ -510,8 +530,8 @@ export function renderStok(root, d, an) {
 
       byId('copy-stok-sku-btn')?.addEventListener('click', function () {
         var latestFiltered = getFilteredSkuList();
-        openCopyTSV('Salin ALL STOCK PER SKU', ['No', 'SKU', 'Barcode', 'Nama Barang', 'Total Stok', 'Jumlah Lokasi', 'Status'], latestFiltered.map(function (r, idx) {
-          return [idx + 1, r.sku, r.barcodes.join(', ') || '-', r.nama, r.totalQty, r.locationCount, r.statusLabel];
+        openCopyTSV('Salin ALL STOCK PER SKU', ['No', 'SKU', 'Barcode', 'Nama Barang', 'Total Stok', 'Jumlah Lokasi', 'Status', 'Update Terakhir (WIB)', 'Diubah Oleh'], latestFiltered.map(function (r, idx) {
+          return [idx + 1, r.sku, r.barcodes.join(', ') || '-', r.nama, r.totalQty, r.locationCount, r.statusLabel, r.lastAtWib || '-', r.lastBy || '-'];
         }));
       });
 
@@ -531,7 +551,7 @@ export function renderStok(root, d, an) {
 
     var buildStokTbodyHtml = function (list: any[]) {
       if (list.length === 0) {
-        return '<tr><td colspan="' + (canViewStockHistory ? '8' : '7') + '" class="muted" style="text-align:center;padding:28px">' +
+        return '<tr><td colspan="' + (canViewStockHistory ? '9' : '8') + '" class="muted" style="text-align:center;padding:28px">' +
           ((an && an.rows && an.rows.length === 0) ? 'Belum ada data stok aktif di gudang ini.' : 'Tidak ada barang dengan kata kunci atau filter tersebut.') +
           '</td></tr>';
       }
@@ -551,6 +571,7 @@ export function renderStok(root, d, an) {
           '<td>' + expCell + '</td>' +
           '<td class="right num"><strong>' + fmtNum(r.qty) + '</strong></td>' +
           '<td>' + badge + '</td>' +
+          '<td class="mono ts-cell"><div>' + esc(r.lastAtWib || '-') + '</div>' + (r.lastBy ? '<div class="muted" style="font-size:11px">' + esc(r.lastBy) + '</div>' : '') + '</td>' +
           (canViewStockHistory ? '<td class="right"><button type="button" class="btn btn-sm" data-stok-detail-sku="' + esc(r.sku) + '" data-stok-detail-bc="' + esc(r.barcode || '') + '">Riwayat</button></td>' : '') +
           '</tr>';
       }).join('');
@@ -594,7 +615,7 @@ export function renderStok(root, d, an) {
       (appState.stokCategoryFilter ? ' · Kategori: <strong>' + esc(appState.stokCategoryFilter) + '</strong>' : '') +
       (appState.searchState.stok.trim() ? ' · Kata kunci: <strong>' + esc(appState.searchState.stok.trim()) + '</strong>' : '') +
       '</div>' +
-      '<div class="table-wrap"><table><thead><tr><th>Lokasi</th><th>Barcode</th><th>SKU</th><th>Nama Barang</th><th>Info Expire</th><th class="right">Stok</th><th>Status</th>' + (canViewStockHistory ? '<th class="right">Detail</th>' : '') + '</tr></thead><tbody id="stok-table-body">' +
+      '<div class="table-wrap"><table><thead><tr><th>Lokasi</th><th>Barcode</th><th>SKU</th><th>Nama Barang</th><th>Info Expire</th><th class="right">Stok</th><th>Status</th><th>Update Terakhir (WIB)</th>' + (canViewStockHistory ? '<th class="right">Detail</th>' : '') + '</tr></thead><tbody id="stok-table-body">' +
       buildStokTbodyHtml(stokPaged.pageItems) +
       '</tbody></table></div>' +
       buildPaginationBarHtml('stok', stokPaged) +
@@ -687,7 +708,8 @@ export function renderStok(root, d, an) {
       openCameraScanner(function (code) {
         var nb = normBarcode(code);
         var ns = normSku(code);
-        var m = findMasterByBarcode(d.master, nb) || findMasterBySku(d.master, ns);
+        var activeM = filterActiveRecords(d.master);
+        var m = findMasterByBarcode(activeM, nb) || findMasterBySku(activeM, ns);
         var rowHit = !m ? an.rows.find(function (r) { return normBarcode(r.barcode) === nb || normSku(r.sku) === ns; }) : null;
         appState.searchState.stok = nb || ns || (m && m.nama) || (rowHit && rowHit.nama) || code;
         appState.stokPage = 1;
@@ -705,9 +727,9 @@ export function renderStok(root, d, an) {
 
     byId('copy-stok-btn')?.addEventListener('click', function () {
       var latestRows = getFilteredStokRows();
-      openCopyTSV('Salin Tabel Stok', ['Lokasi', 'Barcode', 'SKU', 'Nama Barang', 'Kategori', 'Tgl Expire', 'Status Expire', 'Qty'], latestRows.map(function (r) {
+      openCopyTSV('Salin Tabel Stok', ['Lokasi', 'Barcode', 'SKU', 'Nama Barang', 'Kategori', 'Tgl Expire', 'Status Expire', 'Qty', 'Update Terakhir (WIB)', 'Diubah Oleh'], latestRows.map(function (r) {
         var eb = an.skuExpMap[normSku(r.sku)];
-        return [r.lok, r.barcode, r.sku, r.nama, r.kategori || 'Lainnya', eb ? eb.exp : '', eb ? eb.expInfo.label : '', r.qty];
+        return [r.lok, r.barcode, r.sku, r.nama, r.kategori || 'Lainnya', eb ? eb.exp : '', eb ? eb.expInfo.label : '', r.qty, r.lastAtWib || '-', r.lastBy || '-'];
       }));
     });
 
@@ -898,10 +920,10 @@ export function renderAnalitik(root, d, an) {
     days14.push(entry);
     dayMap[dt] = entry;
   }
-  (d.masuk || []).forEach(function (r) {
+  filterActiveRecords(d.masuk).forEach(function (r) {
     if (r.tgl && dayMap[r.tgl] && (!cut || r.tgl >= cut)) dayMap[r.tgl].masuk += Number(r.qty || 0);
   });
-  (d.keluar || []).forEach(function (r) {
+  filterActiveRecords(d.keluar).forEach(function (r) {
     if (r.tgl && dayMap[r.tgl] && (!cut || r.tgl >= cut)) dayMap[r.tgl].keluar += Number(r.qty || 0);
   });
 
@@ -941,7 +963,7 @@ export function renderAnalitik(root, d, an) {
   // Agregat 30 hari keluar per SKU
   var out30Map = Object.create(null);
   var totalOut30 = 0;
-  (d.keluar || []).forEach(function (r) {
+  filterActiveRecords(d.keluar).forEach(function (r) {
     if (!r.tgl || r.tgl < start30 || (cut && r.tgl < cut)) return;
     var s = normSku(r.sku);
     if (!s) return;

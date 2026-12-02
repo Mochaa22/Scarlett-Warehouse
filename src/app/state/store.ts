@@ -24,6 +24,9 @@ export const FIELDS = [
   'batches',
   'cycleCounts',
   'inboundRegister',
+  'auditLogs',
+  'lokasiMeta',
+  'supplierMeta',
   'cutoff',
   'min',
   'mode',
@@ -86,6 +89,7 @@ export const ICONS: Record<string, string> = {
     '<path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 12 10 5 10-5"/><path d="m2 17 10 5 10-5"/>',
   analitik: '<path d="M3 3v18h18"/><path d="M7 16v-4"/><path d="M12 16V8"/><path d="M17 16v-6"/>',
   cek: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/>',
+  audit: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>',
   gudang:
     '<path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/><path d="M9 9v.01"/><path d="M9 12v.01"/><path d="M9 15v.01"/>',
   master:
@@ -246,6 +250,14 @@ export interface AppStateContainer {
   keluarFrom: string;
   keluarTo: string;
   reportFilter: ReportFilterState;
+  auditFilter: {
+    q: string;
+    module: string;
+    action: string;
+    actor: string;
+    from: string;
+    to: string;
+  };
   masterSearch: string;
   lokasiSearch: string;
   masterEditIdx: number | null;
@@ -368,6 +380,7 @@ export const appState: AppStateContainer = {
   keluarFrom: '',
   keluarTo: '',
   reportFilter: { category: 'all', period: 'all', from: '', to: '', status: 'all', q: '' },
+  auditFilter: { q: '', module: 'all', action: 'all', actor: '', from: '', to: '' },
   masterSearch: '',
   lokasiSearch: '',
   masterEditIdx: null,

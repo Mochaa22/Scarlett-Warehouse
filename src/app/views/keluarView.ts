@@ -1,3 +1,4 @@
+import { filterActiveRecords, formatLegacyOrWibTimestamp, formatWibDateTime, getRecordCreator, getRecordTxTimestamp, getRecordUpdatedTimestamp, isRecordDeleted, recordAuditEvent, stampCreateMetadata, stampSoftDeleteMetadata, stampUpdateMetadata } from '../core/auditTimestamp.ts';
 import { isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
 import { buildFefoLocationSuggestions, computeStockForMode, computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku, validateKeluarItem } from '../core/stockEngine.ts';
 import { curData, getWhMeta, saveRegistry, writeWarehouseData } from '../core/warehouseRegistry.ts';
@@ -6,21 +7,22 @@ import { buildKeluarWhatsappSlip, openWhatsappSlipModal, removeTxSafely } from '
 import { exportFilteredOutboundExcel } from '../services/xlsxService.ts';
 import { SOUND_KEY, appState, renderApp, safeSet } from '../state/store.ts';
 import { openBulkTxModal } from '../ui/bulkTxModal.ts';
-import { confirmDialog, iconSvg, openCopyTSV, pageHeaderHtml, showToast } from '../ui/feedback.ts';
+import { confirmDialog, iconSvg, openCopyTSV, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
 import { classifyExpiry, esc, fmtNum, getPeriodFileSlug, getPeriodLabel, matchesDatePeriod, normBarcode, normLoc, normSku, parseExpDate, parseQty, stockKey, todayISO, uid } from '../utils/format.ts';
 import { byId, targetEl } from '../utils/dom.ts';
 
 // === HALAMAN 3: BARANG KELUAR (STOCKKEEPER & ADMIN ANCANTHO) ===
 export function renderKeluar(root, d, an) {
+  var activeMaster = filterActiveRecords(d.master);
   var locSet = new Set(d.lokasi.map(normLoc));
   an.rows.forEach(function (r) { if (r.qty > 0) locSet.add(r.lok); });
   var sortedLocs = Array.from(locSet).sort();
   var locOpts = sortedLocs.map(function (l) { return '<option value="' + esc(l) + '">'; }).join('');
-  var bcOpts = d.master.map(function (m) { return '<option value="' + esc(m.barcode) + '">' + esc(m.sku + ' — ' + m.nama) + '</option>'; }).join('');
+  var bcOpts = activeMaster.map(function (m) { return '<option value="' + esc(m.barcode) + '">' + esc(m.sku + ' — ' + m.nama) + '</option>'; }).join('');
   var expMonths = Number(d.expMonths || 7);
 
-  var allKeluar = (d.keluar || []).slice().reverse();
+  var allKeluar = filterActiveRecords(d.keluar).slice().reverse();
   var pendingCount = allKeluar.filter(function (r) { return !isMasukAncanthoDone(r); }).length;
   var doneCount = allKeluar.length - pendingCount;
   var isSkOut = getEffectiveRole() === 'stockkeeper';
@@ -67,7 +69,7 @@ export function renderKeluar(root, d, an) {
     var pre = window.__keluarPrefill || null;
     window.__keluarPrefill = null;
 
-    var editItem = appState.keluarEditId ? (d.keluar || []).find(function (x) { return x.id === appState.keluarEditId; }) : null;
+    var editItem = appState.keluarEditId ? allKeluar.find(function (x) { return x.id === appState.keluarEditId; }) : null;
     if (editItem && isSkOut && isMasukAncanthoDone(editItem)) editItem = null;
     if (appState.keluarEditId && !editItem) appState.keluarEditId = '';
 
@@ -78,14 +80,15 @@ export function renderKeluar(root, d, an) {
     var defaultQty = editItem ? String(editItem.qty || '') : (pre && pre.qty ? String(pre.qty) : '');
     var latestRow = isSkOut ? allKeluar.find(function (r) { return !isMasukAncanthoDone(r); }) : (allKeluar[0] || null);
     var rapidOutRow = (!editItem && appState.lastRapidKeluarId)
-      ? (d.keluar || []).find(function (x) { return x.id === appState.lastRapidKeluarId && !isMasukAncanthoDone(x); })
+      ? allKeluar.find(function (x) { return x.id === appState.lastRapidKeluarId && !isMasukAncanthoDone(x); })
       : null;
 
+    var editTxWibOut = editItem ? getRecordTxTimestamp(editItem) : '';
     html += '<div class="card' + (editItem ? ' masuk-edit-card' : '') + '">' +
       '<div class="card-header">' +
       '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
       '<h2 class="card-title">' + (editItem ? 'Edit Barang Keluar Sebelumnya' : 'Input Stockkeeper') + '</h2>' +
-      (editItem ? '<span class="badge badge-warn">Sedang Edit (' + esc(editItem.tgl || '-') + ')</span>' : '') +
+      (editItem ? '<span class="badge badge-warn">Sedang Edit (' + esc(editTxWibOut) + ')</span>' : '') +
       '</div>' +
       '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">' +
       (!editItem && latestRow ? '<button type="button" class="btn btn-sm" id="out-edit-last-btn">Edit Input Terakhir</button>' : '') +
@@ -95,6 +98,12 @@ export function renderKeluar(root, d, an) {
       '</div></div>' +
       '<form id="form-keluar" class="form-grid">' +
       '<div class="field"><label for="out-sk-name">Nama Stockkeeper</label><input id="out-sk-name" type="text" class="input" value="' + esc(defaultSk) + '" placeholder="Mis. Sari / Budi" required /></div>' +
+      '<div class="field"><label for="out-wib-time">' + (editItem ? 'Waktu Input Awal (WIB)' : 'Waktu Input Otomatis (WIB)') + '</label>' +
+      '<input id="out-wib-time" type="text" class="input mono ts-live-input" readonly' +
+      (editItem ? '' : ' data-live-wib-clock="input"') +
+      ' value="' + esc(editItem ? (editTxWibOut + ' WIB') : (formatWibDateTime() + ' WIB')) + '" aria-label="Waktu Input Otomatis WIB" />' +
+      (editItem ? '<div class="muted mono" style="font-size:11px;margin-top:3px">Edit dicatat otomatis: <span data-live-wib-clock="text">' + esc(formatWibDateTime() + ' WIB') + '</span></div>' : '') +
+      '</div>' +
       '<div class="field"><label for="out-lok">Lokasi</label><input id="out-lok" type="text" class="input" list="dl-keluar-lokasi" value="' + esc(defaultLok) + '" autocapitalize="characters" enterkeyhint="next" placeholder="Contoh: RAK-A1" autocomplete="off" required /><div id="out-loc-chips" class="fefo-chip-row"></div></div>' +
       '<div class="field span-2"><label for="out-product">Barang di lokasi</label><select id="out-product" class="input" aria-describedby="out-product-status"></select>' +
       '<div id="out-product-status" class="muted" style="font-size:12px;margin-top:4px" aria-live="polite"></div></div>' +
@@ -111,7 +120,7 @@ export function renderKeluar(root, d, an) {
       '<datalist id="dl-keluar-bc">' + bcOpts + '</datalist>' +
       (rapidOutRow ? (
         '<div class="rapid-strip">' +
-        '<div class="rapid-strip-info"><strong>Scan Beruntun Aktif:</strong> ' + esc(rapidOutRow.nama || rapidOutRow.sku) + ' · <span class="masuk-loc-pill">' + esc(rapidOutRow.lok) + '</span> · Keluar saat ini <strong class="num">-' + fmtNum(rapidOutRow.qty) + ' PCS</strong></div>' +
+        '<div class="rapid-strip-info"><strong>Scan Beruntun Aktif:</strong> ' + esc(rapidOutRow.nama || rapidOutRow.sku) + ' · <span class="masuk-loc-pill">' + esc(rapidOutRow.lok) + '</span> · Keluar saat ini <strong class="num">-' + fmtNum(rapidOutRow.qty) + ' PCS</strong> · <span class="mono" style="font-size:12px">' + esc(getRecordUpdatedTimestamp(rapidOutRow)) + ' WIB</span></div>' +
         '<div class="rapid-strip-actions">' +
         '<button type="button" class="btn btn-primary btn-sm" data-rapid-out="1">+1</button>' +
         '<button type="button" class="btn btn-sm" data-rapid-out="5">+5</button>' +
@@ -124,7 +133,7 @@ export function renderKeluar(root, d, an) {
     var rowsSk = allKeluar.filter(function (r) {
       if (!matchesDatePeriod(r.tgl, appState.keluarPeriod, appState.keluarFrom, appState.keluarTo)) return false;
       if (!q) return true;
-      return [r.tgl, r.by, r.barcode, r.sku, r.nama, r.lok, r.exp, r.ancanthoBy, r.ancanthoKet].join(' ').toUpperCase().indexOf(q) >= 0;
+      return [r.tgl, r.by, getRecordCreator(r), getRecordTxTimestamp(r), getRecordUpdatedTimestamp(r), r.barcode, r.sku, r.nama, r.lok, r.exp, r.ancanthoBy, r.ancanthoAt, r.ancanthoKet].join(' ').toUpperCase().indexOf(q) >= 0;
     });
     activeFilteredKeluar = rowsSk;
     var shownSk = rowsSk.slice(0, 100);
@@ -135,7 +144,7 @@ export function renderKeluar(root, d, an) {
       keluarToolbarControls +
       '<button type="button" class="btn btn-sm" id="copy-keluar-btn">Salin ke Sheets</button>' +
       '</div>' +
-      '<div class="table-wrap"><table><thead><tr><th>Tanggal</th><th>Stockkeeper</th><th>Barcode / Produk</th><th>Lokasi</th><th>Expiry Date</th><th class="right">Qty</th><th>Status Validasi</th><th>Status Ancantho</th><th class="right">Aksi</th></tr></thead><tbody>';
+      '<div class="table-wrap"><table><thead><tr><th>Waktu (WIB)</th><th>Dibuat Oleh</th><th>Barcode / Produk</th><th>Lokasi</th><th>Expiry Date</th><th class="right">Qty</th><th>Status Validasi</th><th>Ancantho &amp; Diubah (WIB)</th><th class="right">Aksi</th></tr></thead><tbody>';
 
     if (shownSk.length === 0) {
       html += '<tr><td colspan="9" class="muted" style="text-align:center;padding:24px">Belum ada data input barang keluar.</td></tr>';
@@ -149,20 +158,27 @@ export function renderKeluar(root, d, an) {
           var ei = classifyExpiry(r.exp, expMonths);
           expBadge = ' <span class="badge ' + ei.badgeCls + '">' + esc(ei.label) + '</span>';
         }
+        var txTime = getRecordTxTimestamp(r);
+        var creator = getRecordCreator(r);
+        var updatedTime = getRecordUpdatedTimestamp(r);
         html += '<tr' + (isEditingRow ? ' class="tr-highlight"' : '') + '>' +
-          '<td class="num">' + esc(r.tgl || '-') + '</td>' +
-          '<td><strong>' + esc(r.by || '-') + '</strong></td>' +
+          '<td class="mono ts-cell">' + esc(txTime) + '</td>' +
+          '<td><strong>' + esc(creator) + '</strong></td>' +
           '<td><div class="mono" style="font-size:12px">' + esc(r.barcode || r.sku || '-') + '</div><div style="font-size:12.5px">' + esc(r.nama || '-') + '</div></td>' +
           '<td><span class="masuk-loc-pill">' + esc(r.lok || '-') + '</span></td>' +
           '<td class="num">' + (r.exp ? (esc(r.exp) + expBadge) : '<span class="muted">-</span>') + '</td>' +
           '<td class="right num"><strong>-' + fmtNum(r.qty) + '</strong></td>' +
           '<td><span class="badge badge-' + st.cls + '">' + esc(st.text) + '</span></td>' +
           '<td>' + (isDone
-            ? '<span class="badge badge-ok">✓ Done Transfer</span>' + (r.ancanthoBy ? '<div class="muted" style="font-size:11px;margin-top:2px">' + esc(r.ancanthoBy) + '</div>' : '')
+            ? '<span class="badge badge-ok">✓ Done Transfer</span>' +
+              (r.ancanthoBy ? '<div class="muted" style="font-size:11px;margin-top:2px">' + esc(r.ancanthoBy) + '</div>' : '') +
+              (r.ancanthoAt ? '<div class="muted mono" style="font-size:11px;margin-top:1px">Done: ' + esc(formatLegacyOrWibTimestamp(r.ancanthoAt, r.tgl || '')) + '</div>' : '')
             : isSkOut
               ? '<span class="badge badge-warn">Menunggu Admin</span>'
-              : '<button type="button" class="btn btn-primary btn-sm" data-keluar-done="' + esc(r.id) + '">Done Transfer</button>') + '</td>' +
+              : '<button type="button" class="btn btn-primary btn-sm" data-keluar-done="' + esc(r.id) + '">Done Transfer</button>') +
+          '<div class="muted mono" style="font-size:11px;margin-top:2px">Ubah: ' + esc(updatedTime) + '</div></td>' +
           '<td class="right" style="white-space:nowrap">' +
+          '<button type="button" class="btn btn-sm" data-detail-keluar="' + esc(r.id) + '">Detail</button> ' +
           ((isSkOut && isDone)
             ? '<span class="muted" style="font-size:11.5px">Terkunci</span>'
             : ('<button type="button" class="btn btn-sm" data-edit-keluar="' + esc(r.id) + '">Edit</button> ' +
@@ -229,7 +245,7 @@ export function renderKeluar(root, d, an) {
       if (selectedProduct) return selectedProduct;
       var b = normBarcode(rawCode);
       if (!b) return null;
-      var mf = findMasterByBarcode(d.master, b) || findMasterBySku(d.master, b);
+      var mf = findMasterByBarcode(activeMaster, b) || findMasterBySku(activeMaster, b);
       if (mf) return { barcode: normBarcode(mf.barcode || b), sku: normSku(mf.sku), nama: String(mf.nama || '').trim(), fromMaster: true };
       var stk = an.rows.find(function (r) { return normBarcode(r.barcode) === b || normSku(r.sku) === normSku(b); });
       if (stk) return { barcode: normBarcode(stk.barcode || b), sku: normSku(stk.sku), nama: String(stk.nama || '').trim(), fromMaster: false };
@@ -391,7 +407,7 @@ export function renderKeluar(root, d, an) {
       var existing = null;
       for (var i = dNow.keluar.length - 1; i >= 0; i--) {
         var item = dNow.keluar[i];
-        if (isMasukAncanthoDone(item)) continue;
+        if (!item || isRecordDeleted(item) || isMasukAncanthoDone(item)) continue;
         if (item.tgl !== tgl || normLoc(item.lok) !== lok) continue;
         var sameProd = normBarcode(item.barcode) === prod.barcode || (prod.sku !== '5000054' && normSku(item.sku) === prod.sku);
         if (!sameProd) continue;
@@ -400,14 +416,26 @@ export function renderKeluar(root, d, an) {
       }
 
       if (existing) {
+        var beforeRapid = Object.assign({}, existing);
         existing.qty = Number(existing.qty || 0) + 1;
+        stampUpdateMetadata(existing, beforeRapid, { actor: skName });
+        recordAuditEvent(dNow, {
+          module: 'BARANG_KELUAR',
+          action: 'RAPID_SCAN',
+          entityId: existing.id,
+          entityLabel: (existing.sku || '') + ' · ' + (existing.nama || ''),
+          actor: skName,
+          summary: 'Rapid Scan +1 Barang Keluar ' + (existing.nama || existing.sku) + ' (' + lok + ' -> ' + existing.qty + ')',
+          before: beforeRapid,
+          after: existing
+        });
         appState.lastRapidKeluarId = existing.id;
         writeWarehouseData(appState.W.cur, dNow);
         playBeep(true);
-        showToast('-1 ' + (existing.nama || existing.sku) + ' dari ' + lok + ' (Keluar: ' + fmtNum(existing.qty) + ')', 'ok');
+        showToast('-1 ' + (existing.nama || existing.sku) + ' dari ' + lok + ' (Keluar: ' + fmtNum(existing.qty) + ' · ' + (existing.updated_at || formatWibDateTime()) + ' WIB)', 'ok');
       } else {
         var newId = uid();
-        dNow.keluar.push({
+        var createdRapid = stampCreateMetadata({
           id: newId,
           tgl: tgl,
           barcode: prod.barcode,
@@ -423,11 +451,21 @@ export function renderKeluar(root, d, an) {
           ancanthoBy: '',
           ancanthoKet: '',
           ancanthoAt: ''
+        }, { actor: skName });
+        dNow.keluar.push(createdRapid);
+        recordAuditEvent(dNow, {
+          module: 'BARANG_KELUAR',
+          action: 'CREATE',
+          entityId: createdRapid.id,
+          entityLabel: (createdRapid.sku || '') + ' · ' + (createdRapid.nama || ''),
+          actor: skName,
+          summary: 'Rapid Scan Barang Keluar baru ' + (createdRapid.nama || createdRapid.sku) + ' (' + lok + ', -1)',
+          after: createdRapid
         });
         appState.lastRapidKeluarId = newId;
         writeWarehouseData(appState.W.cur, dNow);
         playBeep(true);
-        showToast('Keluar baru: ' + (prod.nama || prod.sku) + ' -1 dari ' + lok, 'ok');
+        showToast('Keluar baru: ' + (prod.nama || prod.sku) + ' -1 dari ' + lok + ' (' + (createdRapid.tx_at || formatWibDateTime()) + ' WIB)', 'ok');
       }
       renderApp();
       setTimeout(function () {
@@ -478,11 +516,21 @@ export function renderKeluar(root, d, an) {
         var delta = Number(btn.getAttribute('data-rapid-out') || 0);
         if (!appState.lastRapidKeluarId || !delta) return;
         var dNow = curData();
-        var target = (dNow.keluar || []).find(function (x) { return x.id === appState.lastRapidKeluarId; });
+        var target = (dNow.keluar || []).find(function (x) { return x.id === appState.lastRapidKeluarId && !isRecordDeleted(x); });
         if (!target) return;
+        var beforeRapidDelta = Object.assign({}, target);
         var nextQty = Number(target.qty || 0) + delta;
         if (nextQty <= 0) {
-          dNow.keluar = (dNow.keluar || []).filter(function (x) { return x.id !== target.id; });
+          stampSoftDeleteMetadata(target);
+          recordAuditEvent(dNow, {
+            module: 'BARANG_KELUAR',
+            action: 'SOFT_DELETE',
+            entityId: target.id,
+            entityLabel: (target.sku || '') + ' · ' + (target.nama || ''),
+            summary: 'Batal rapid scan keluar (soft delete) ' + (target.nama || target.sku),
+            before: beforeRapidDelta,
+            after: target
+          });
           appState.lastRapidKeluarId = '';
           writeWarehouseData(appState.W.cur, dNow);
           showToast('Baris rapid scan keluar dibatalkan', 'ok');
@@ -497,6 +545,16 @@ export function renderKeluar(root, d, an) {
             }
           }
           target.qty = nextQty;
+          stampUpdateMetadata(target, beforeRapidDelta);
+          recordAuditEvent(dNow, {
+            module: 'BARANG_KELUAR',
+            action: 'RAPID_SCAN',
+            entityId: target.id,
+            entityLabel: (target.sku || '') + ' · ' + (target.nama || ''),
+            summary: 'Rapid scan (' + (delta > 0 ? '+' : '') + delta + ') ' + (target.nama || target.sku) + ' -> ' + nextQty,
+            before: beforeRapidDelta,
+            after: target
+          });
           writeWarehouseData(appState.W.cur, dNow);
           playBeep(true);
           showToast((delta > 0 ? '+' : '') + delta + ' -> ' + (target.nama || target.sku) + ': -' + fmtNum(nextQty) + ' PCS', 'ok');
@@ -611,9 +669,10 @@ export function renderKeluar(root, d, an) {
       function commitOut() {
         var dSave = curData();
         if (editItem) {
-          var idx = (dSave.keluar || []).findIndex(function (x) { return x.id === editItem.id; });
+          var idx = (dSave.keluar || []).findIndex(function (x) { return x.id === editItem.id && !isRecordDeleted(x); });
           if (idx >= 0) {
             var target = dSave.keluar[idx];
+            var beforeEdit = Object.assign({}, target);
             target.by = skName;
             target.barcode = realBc;
             target.sku = sku;
@@ -621,17 +680,28 @@ export function renderKeluar(root, d, an) {
             target.lok = lok;
             target.exp = exp;
             target.qty = qty;
+            stampUpdateMetadata(target, beforeEdit, { actor: skName });
+            recordAuditEvent(dSave, {
+              module: 'BARANG_KELUAR',
+              action: 'UPDATE',
+              entityId: target.id,
+              entityLabel: (target.sku || '') + ' · ' + (target.nama || ''),
+              actor: skName,
+              summary: 'Edit Barang Keluar ' + (target.nama || target.sku) + ' (' + target.lok + ', Qty ' + target.qty + ')',
+              before: beforeEdit,
+              after: target
+            });
             writeWarehouseData(appState.W.cur, dSave);
             appState.keluarEditId = '';
             playBeep(true);
-            showToast('Perubahan barang keluar disimpan', 'ok');
+            showToast('Perubahan barang keluar disimpan (' + (target.updated_at || formatWibDateTime()) + ' WIB)', 'ok');
             renderApp();
             return;
           }
         }
 
         var newOutId = uid();
-        dSave.keluar.push({
+        var createdOut = stampCreateMetadata({
           id: newOutId,
           tgl: tgl,
           barcode: realBc,
@@ -647,11 +717,21 @@ export function renderKeluar(root, d, an) {
           ancanthoBy: '',
           ancanthoKet: '',
           ancanthoAt: ''
+        }, { actor: skName });
+        dSave.keluar.push(createdOut);
+        recordAuditEvent(dSave, {
+          module: 'BARANG_KELUAR',
+          action: 'CREATE',
+          entityId: createdOut.id,
+          entityLabel: (createdOut.sku || '') + ' · ' + (createdOut.nama || ''),
+          actor: skName,
+          summary: 'Input Barang Keluar ' + (createdOut.nama || createdOut.sku) + ' (' + lok + ', -' + qty + ')',
+          after: createdOut
         });
         appState.lastRapidKeluarId = newOutId;
         writeWarehouseData(appState.W.cur, dSave);
         playBeep(true);
-        showToast('Barang keluar dicatat oleh ' + skName + ' (-' + fmtNum(qty) + ' PCS)', 'ok');
+        showToast('Barang keluar dicatat oleh ' + skName + ' (-' + fmtNum(qty) + ' PCS · ' + (createdOut.tx_at || formatWibDateTime()) + ' WIB)', 'ok');
         renderApp();
         setTimeout(function () {
           var nextLoc = byId('out-lok');
@@ -714,7 +794,7 @@ export function renderKeluar(root, d, an) {
       if (appState.keluarAdminFilter === 'pending' && isDone) return false;
       if (appState.keluarAdminFilter === 'done' && !isDone) return false;
       if (!q) return true;
-      return [r.tgl, r.by, r.barcode, r.sku, r.nama, r.lok, r.exp, r.ancanthoBy, r.ancanthoKet].join(' ').toUpperCase().indexOf(q) >= 0;
+      return [r.tgl, r.by, getRecordCreator(r), getRecordTxTimestamp(r), getRecordUpdatedTimestamp(r), r.barcode, r.sku, r.nama, r.lok, r.exp, r.ancanthoBy, r.ancanthoAt, r.ancanthoKet].join(' ').toUpperCase().indexOf(q) >= 0;
     });
     activeFilteredKeluar = rowsAdmin;
     var shownAdmin = rowsAdmin.slice(0, 120);
@@ -734,7 +814,7 @@ export function renderKeluar(root, d, an) {
       '</div>' +
       '<div class="table-wrap"><table><thead><tr>' +
       '<th style="width:44px;text-align:center">Done</th>' +
-      '<th>Stockkeeper &amp; Tgl</th>' +
+      '<th>Waktu &amp; Dibuat Oleh</th>' +
       '<th>Produk &amp; Expire</th>' +
       '<th>Lokasi Asal</th>' +
       '<th class="right">Qty</th>' +
@@ -759,15 +839,16 @@ export function renderKeluar(root, d, an) {
         var rowAdminVal = r.ancanthoBy || '';
         html += '<tr>' +
           '<td style="text-align:center"><input type="checkbox" class="masuk-chk" data-kadmin-chk="' + esc(r.id) + '"' + (isDone ? ' checked' : '') + ' aria-label="Tandai done keluar di Ancantho" /></td>' +
-          '<td><div><strong>' + esc(r.by || '-') + '</strong></div><div class="muted num" style="font-size:11.5px">' + esc(r.tgl || '-') + '</div></td>' +
+          '<td><div><strong>' + esc(getRecordCreator(r)) + '</strong></div><div class="muted mono ts-cell">' + esc(getRecordTxTimestamp(r)) + '</div><div class="muted mono" style="font-size:11px">Ubah: ' + esc(getRecordUpdatedTimestamp(r)) + '</div></td>' +
           '<td><div class="mono" style="font-size:12px">' + esc(r.barcode || r.sku || '-') + '</div><div style="font-size:12.5px">' + esc(r.nama || '-') + '</div>' + (r.exp ? '<div class="num" style="font-size:11.5px;margin-top:2px">Exp: ' + esc(r.exp) + expBadge + '</div>' : '') + '<div style="margin-top:3px"><span class="badge badge-' + st.cls + '">' + esc(st.text) + '</span></div></td>' +
           '<td><span class="masuk-loc-pill">' + esc(r.lok || '-') + '</span></td>' +
           '<td class="right num"><strong>-' + fmtNum(r.qty) + '</strong></td>' +
           '<td><input type="text" class="input masuk-admin-inp" data-kadmin-by="' + esc(r.id) + '" value="' + esc(rowAdminVal) + '" placeholder="' + esc(activeAdminDefault || 'Nama Admin') + '" /></td>' +
           '<td><input type="text" class="input masuk-admin-inp" data-kadmin-ket="' + esc(r.id) + '" value="' + esc(r.ancanthoKet || '') + '" placeholder="Keterangan proses Ancantho…" /></td>' +
           '<td class="right" style="white-space:nowrap">' +
+          '<button type="button" class="btn btn-sm" data-detail-keluar="' + esc(r.id) + '">Detail</button> ' +
           (isDone
-            ? '<span class="badge badge-ok">✓ Done</span>' + (r.ancanthoAt ? '<div class="muted num" style="font-size:11px;margin:2px 0">' + esc(r.ancanthoAt) + '</div>' : '') + ' <button type="button" class="btn btn-sm" data-kadmin-undo="' + esc(r.id) + '">Batal</button>'
+            ? '<span class="badge badge-ok">✓ Done</span>' + (r.ancanthoAt ? '<div class="muted mono ts-cell" style="margin:2px 0">' + esc(formatLegacyOrWibTimestamp(r.ancanthoAt)) + '</div>' : '') + ' <button type="button" class="btn btn-sm" data-kadmin-undo="' + esc(r.id) + '">Batal</button>'
             : '<button type="button" class="btn btn-primary btn-sm" data-kadmin-submit="' + esc(r.id) + '">Submit Done</button>') +
           '</td></tr>';
       });
@@ -838,9 +919,10 @@ export function renderKeluar(root, d, an) {
     }
 
     var dNow = curData();
-    var target = (dNow.keluar || []).find(function (x) { return x.id === id; });
+    var target = (dNow.keluar || []).find(function (x) { return x.id === id && !isRecordDeleted(x); });
     if (!target || (nextDone && isMasukAncanthoDone(target))) return;
 
+    var beforeAdmin = Object.assign({}, target);
     if (ketInp) target.ancanthoKet = ketInp.value.trim();
     if (onlyUpdateFields) {
       if (rowAdmin) target.ancanthoBy = rowAdmin;
@@ -849,12 +931,24 @@ export function renderKeluar(root, d, an) {
       if (nextDone) {
         appState.keluarAdminName = adminWho;
         target.ancanthoBy = adminWho;
-        var now = new Date();
-        target.ancanthoAt = todayISO() + ' ' + String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+        target.ancanthoAt = formatWibDateTime();
       } else {
         target.ancanthoAt = '';
       }
     }
+    stampUpdateMetadata(target, beforeAdmin, { actor: rowAdmin || adminWho || undefined });
+    recordAuditEvent(dNow, {
+      module: 'BARANG_KELUAR',
+      action: onlyUpdateFields ? 'UPDATE' : (nextDone ? 'SUBMIT_ANCANTHO' : 'UNDO_ANCANTHO'),
+      entityId: target.id,
+      entityLabel: (target.sku || '') + ' · ' + (target.nama || ''),
+      actor: rowAdmin || adminWho || undefined,
+      summary: onlyUpdateFields
+        ? ('Update catatan admin Barang Keluar ' + (target.nama || target.sku))
+        : (nextDone ? ('Submit Done Ancantho Barang Keluar ' + (target.nama || target.sku)) : ('Batalkan Done Ancantho Barang Keluar ' + (target.nama || target.sku))),
+      before: beforeAdmin,
+      after: target
+    });
 
     writeWarehouseData(appState.W.cur, dNow);
     if (!onlyUpdateFields) {
@@ -863,6 +957,14 @@ export function renderKeluar(root, d, an) {
       renderApp();
     }
   }
+
+  root.querySelectorAll('[data-detail-keluar]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var id = b.getAttribute('data-detail-keluar');
+      var row = allKeluar.find(function (x) { return x.id === id; });
+      if (row) openTransactionDetailModal(row, { moduleLabel: 'BARANG KELUAR' });
+    });
+  });
 
   root.querySelectorAll('[data-keluar-role]').forEach(function (b) {
     b.addEventListener('click', function () {
@@ -942,12 +1044,13 @@ export function renderKeluar(root, d, an) {
     copyBtn.addEventListener('click', function () {
       openCopyTSV(
         'Salin Barang Keluar & Status Ancantho',
-        ['Tanggal', 'Stockkeeper', 'Barcode', 'SKU', 'Nama Produk', 'Lokasi', 'Expiry Date', 'Qty', 'Status Validasi', 'Status Ancantho', 'Admin Ancantho', 'Keterangan Admin', 'Waktu Done'],
+        ['Waktu (WIB)', 'Dibuat Oleh', 'Tanggal', 'Barcode', 'SKU', 'Nama Produk', 'Lokasi', 'Expiry Date', 'Qty', 'Status Validasi', 'Status Ancantho', 'Admin Ancantho', 'Keterangan Admin', 'Waktu Done (WIB)', 'Terakhir Diubah (WIB)'],
         activeFilteredKeluar.map(function (r) {
           var st = validateKeluarItem(r, d, an.stockMap, false);
           return [
+            getRecordTxTimestamp(r),
+            getRecordCreator(r),
             r.tgl,
-            r.by || '',
             r.barcode,
             r.sku,
             r.nama,
@@ -958,7 +1061,8 @@ export function renderKeluar(root, d, an) {
             isMasukAncanthoDone(r) ? 'DONE' : 'MENUNGGU',
             r.ancanthoBy || '',
             r.ancanthoKet || '',
-            r.ancanthoAt || ''
+            r.ancanthoAt ? formatLegacyOrWibTimestamp(r.ancanthoAt) : '',
+            getRecordUpdatedTimestamp(r)
           ];
         })
       );

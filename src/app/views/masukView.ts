@@ -1,3 +1,4 @@
+import { filterActiveRecords, formatLegacyOrWibTimestamp, formatWibDateTime, getRecordCreator, getRecordTxTimestamp, getRecordUpdatedTimestamp, recordAuditEvent, stampCreateMetadata, stampUpdateMetadata } from '../core/auditTimestamp.ts';
 import { getMasukInboundMatch, isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
 import { computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku } from '../core/stockEngine.ts';
 import { curData, getWhMeta, saveRegistry, writeWarehouseData } from '../core/warehouseRegistry.ts';
@@ -6,7 +7,7 @@ import { buildInboundWhatsappSlip, openWhatsappSlipModal, removeTxSafely } from 
 import { exportFilteredInboundExcel, syncMasukBatchQty } from '../services/xlsxService.ts';
 import { SOUND_KEY, appState, renderApp, safeSet } from '../state/store.ts';
 import { openBulkTxModal } from '../ui/bulkTxModal.ts';
-import { iconSvg, openCopyTSV, pageHeaderHtml, showToast } from '../ui/feedback.ts';
+import { iconSvg, openCopyTSV, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
 import { classifyExpiry, esc, fmtNum, getPeriodFileSlug, getPeriodLabel, matchesDatePeriod, normBarcode, normLoc, normSku, parseExpDate, parseQty, todayISO, uid } from '../utils/format.ts';
 import { byId, targetEl } from '../utils/dom.ts';
@@ -17,11 +18,12 @@ let masukRole = 'stockkeeper';
 
 
 export function renderMasuk(root, d) {
+  var activeMaster = filterActiveRecords(d.master);
   var locOpts = d.lokasi.map(function (l) { return '<option value="' + esc(l) + '">'; }).join('');
-  var bcOpts = d.master.map(function (m) { return '<option value="' + esc(m.barcode) + '">' + esc(m.sku + ' — ' + m.nama) + '</option>'; }).join('');
+  var bcOpts = activeMaster.map(function (m) { return '<option value="' + esc(m.barcode) + '">' + esc(m.sku + ' — ' + m.nama) + '</option>'; }).join('');
   var expMonths = Number(d.expMonths || 7);
 
-  var allMasuk = (d.masuk || []).slice().reverse();
+  var allMasuk = filterActiveRecords(d.masuk).slice().reverse();
   var isSkRole = getEffectiveRole() === 'stockkeeper';
 
   var headerActions = '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
@@ -36,7 +38,7 @@ export function renderMasuk(root, d) {
   );
 
   var q = appState.searchState.masuk.trim().toUpperCase();
-  var editItem = appState.masukEditId ? (d.masuk || []).find(function (x) { return x.id === appState.masukEditId; }) : null;
+  var editItem = appState.masukEditId ? allMasuk.find(function (x) { return x.id === appState.masukEditId; }) : null;
   if (editItem && isSkRole && isMasukAncanthoDone(editItem)) editItem = null;
   if (appState.masukEditId && !editItem) appState.masukEditId = '';
   var defaultSk = editItem ? (editItem.by || '') : (appState.masukStockkeeperName || appState.W.user || '');
@@ -45,11 +47,12 @@ export function renderMasuk(root, d) {
   var defaultExp = editItem ? (editItem.exp || '') : '';
   var defaultQty = editItem ? String(editItem.qty || '') : '';
   var latestRow = isSkRole ? allMasuk.find(function (r) { return !isMasukAncanthoDone(r); }) : (allMasuk[0] || null);
+  var editTxWib = editItem ? getRecordTxTimestamp(editItem) : '';
   html += '<div class="card' + (editItem ? ' masuk-edit-card' : '') + '">' +
     '<div class="card-header">' +
     '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
     '<h2 class="card-title">' + (editItem ? 'Edit Barang Masuk Sebelumnya' : 'Input Stockkeeper') + '</h2>' +
-    (editItem ? '<span class="badge badge-warn">Sedang Edit (' + esc(editItem.tgl || '-') + ')</span>' : '') +
+    (editItem ? '<span class="badge badge-warn">Sedang Edit (' + esc(editTxWib) + ')</span>' : '') +
     '</div>' +
     '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">' +
     (!editItem && latestRow ? '<button type="button" class="btn btn-sm" id="in-edit-last-btn">Edit Input Terakhir</button>' : '') +
@@ -59,6 +62,12 @@ export function renderMasuk(root, d) {
     '<form id="form-masuk" class="form-grid">' +
     '<div class="field"><label for="in-sk-name">PIC Stockkeeper</label><input id="in-sk-name" type="text" class="input" value="' + esc(defaultSk) + '" placeholder="Mis. Budi / Rina" required /></div>' +
     '<div class="field"><label for="in-tgl">Tanggal</label><input id="in-tgl" class="input" type="date" required value="' + esc(editItem ? editItem.tgl : todayISO()) + '" /></div>' +
+    '<div class="field"><label for="in-wib-time">' + (editItem ? 'Waktu Input Awal (WIB)' : 'Waktu Input Otomatis (WIB)') + '</label>' +
+    '<input id="in-wib-time" type="text" class="input mono ts-live-input" readonly' +
+    (editItem ? '' : ' data-live-wib-clock="input"') +
+    ' value="' + esc(editItem ? (editTxWib + ' WIB') : (formatWibDateTime() + ' WIB')) + '" aria-label="Waktu Input Otomatis WIB" />' +
+    (editItem ? '<div class="muted mono" style="font-size:11px;margin-top:3px">Edit dicatat otomatis: <span data-live-wib-clock="text">' + esc(formatWibDateTime() + ' WIB') + '</span></div>' : '') +
+    '</div>' +
     '<div class="field span-2"><label for="in-bc">Barcode</label><div class="scan-row"><input id="in-bc" type="text" class="input mono" list="dl-master-bc" value="' + esc(defaultBc) + '" placeholder="Scan / ketik barcode produk…" autocapitalize="characters" enterkeyhint="next" autocomplete="off" required /><button type="button" class="btn" id="in-cam-btn" title="Scan dengan kamera HP">Kamera</button></div></div>' +
     '<div class="field"><label for="in-sku">SKU</label><input id="in-sku" class="input mono" required value="' + esc(editItem ? editItem.sku : '') + '" /></div>' +
     '<div class="field"><label for="in-product">Nama Barang</label><input id="in-product" class="input" required value="' + esc(editItem ? editItem.nama : '') + '" /></div>' +
@@ -83,7 +92,7 @@ export function renderMasuk(root, d) {
     if (appState.masukStatus === 'pending' && done) return false;
     if (appState.masukStatus === 'done' && !done) return false;
     if (!q) return true;
-    return [r.tgl, r.ket, r.by, r.barcode, r.sku, r.nama, r.lok, r.exp, r.ancanthoBy, r.ancanthoKet].join(' ').toUpperCase().indexOf(q) >= 0;
+    return [r.tgl, r.ket, r.by, getRecordCreator(r), getRecordTxTimestamp(r), getRecordUpdatedTimestamp(r), r.barcode, r.sku, r.nama, r.lok, r.exp, r.ancanthoBy, r.ancanthoAt, r.ancanthoKet].join(' ').toUpperCase().indexOf(q) >= 0;
   });
   var shownSk = rowsSk.slice(0, 100);
   var masukPeriodLabel = getPeriodLabel(appState.masukPeriod, appState.masukFrom, appState.masukTo);
@@ -111,7 +120,7 @@ export function renderMasuk(root, d) {
     '<button type="button" class="btn btn-primary btn-sm" id="masuk-export-xlsx-btn">' + iconSvg('download') + '<span>Download Excel (.xlsx)</span></button>' +
     '<button type="button" class="btn btn-sm" id="copy-masuk-btn">Salin ke Sheets</button>' +
     '</div>' +
-    '<div class="table-wrap"><table><thead><tr><th>Tanggal</th><th>Stockkeeper</th><th>Barcode / Produk</th><th>Lokasi</th><th>Expiry Date</th><th class="right">Qty Stockkeeper</th><th class="right">Stock Inbound</th><th>Status Match &amp; Ancantho</th><th>Keterangan</th><th class="right">Aksi</th></tr></thead><tbody>';
+    '<div class="table-wrap"><table><thead><tr><th>Waktu (WIB)</th><th>Dibuat Oleh</th><th>Barcode / Produk</th><th>Lokasi</th><th>Expiry Date</th><th class="right">Qty Stockkeeper</th><th class="right">Stock Inbound</th><th>Status &amp; Diubah (WIB)</th><th>Keterangan</th><th class="right">Aksi</th></tr></thead><tbody>';
 
   if (shownSk.length === 0) {
     html += '<tr><td colspan="10" class="muted" style="text-align:center;padding:24px">Belum ada data input barang masuk.</td></tr>';
@@ -125,9 +134,12 @@ export function renderMasuk(root, d) {
         var ei = classifyExpiry(r.exp, expMonths);
         expBadge = ' <span class="badge ' + ei.badgeCls + '">' + esc(ei.label) + '</span>';
       }
+      var txTime = getRecordTxTimestamp(r);
+      var creator = getRecordCreator(r);
+      var updatedTime = getRecordUpdatedTimestamp(r);
       html += '<tr' + (isEditingRow ? ' class="tr-highlight"' : '') + '>' +
-        '<td class="num">' + esc(r.tgl || '-') + '</td>' +
-        '<td><strong>' + esc(r.by || '-') + '</strong></td>' +
+        '<td class="mono ts-cell">' + esc(txTime) + '</td>' +
+        '<td><strong>' + esc(creator) + '</strong></td>' +
         '<td><div class="mono" style="font-size:12px">' + esc(r.barcode || r.sku || '-') + '</div><div style="font-size:12.5px">' + esc(r.nama || '-') + '</div></td>' +
         '<td><span class="masuk-loc-pill">' + esc(r.lok || '-') + '</span></td>' +
         '<td class="num">' + (r.exp ? (esc(r.exp) + expBadge) : '<span class="muted">-</span>') + '</td>' +
@@ -138,9 +150,13 @@ export function renderMasuk(root, d) {
         (isDone
           ? '<span class="badge badge-ok">✓ Done</span>'
           : '<span class="badge badge-warn">Menunggu Admin</span>') +
-        '</div>' + (isDone && r.ancanthoBy ? '<div class="muted" style="font-size:11px;margin-top:2px">' + esc(r.ancanthoBy) + '</div>' : '') + '</td>' +
+        '</div>' +
+        (isDone && r.ancanthoBy ? '<div class="muted" style="font-size:11px;margin-top:2px">' + esc(r.ancanthoBy) + '</div>' : '') +
+        (isDone && r.ancanthoAt ? '<div class="muted mono" style="font-size:11px;margin-top:1px">Done: ' + esc(formatLegacyOrWibTimestamp(r.ancanthoAt, r.tgl || '')) + '</div>' : '') +
+        '<div class="muted mono" style="font-size:11px;margin-top:2px">Ubah: ' + esc(updatedTime) + '</div></td>' +
         '<td>' + esc(r.ket || '') + '</td>' +
         '<td class="right" style="white-space:nowrap">' +
+        '<button type="button" class="btn btn-sm" data-detail-masuk="' + esc(r.id) + '">Detail</button> ' +
         ((isSkRole && isDone)
           ? '<span class="muted" style="font-size:11.5px">Terkunci</span>'
           : ('<button type="button" class="btn btn-sm" data-edit-masuk="' + esc(r.id) + '">Edit</button> ' +
@@ -191,7 +207,7 @@ export function renderMasuk(root, d) {
 
   function lookupBarcode() {
     var barcode = normBarcode(bcEl.value);
-    var product = findMasterByBarcode(d.master, barcode) || findMasterBySku(d.master, barcode);
+    var product = findMasterByBarcode(activeMaster, barcode) || findMasterBySku(activeMaster, barcode);
     skuEl.value = product ? normSku(product.sku) : '';
     productEl.value = product ? (product.nama || '') : '';
     warnEl.textContent = barcode && !product ? 'Barcode belum ada di Master Barang. Isi SKU dan Nama Barang secara manual.' : '';
@@ -273,20 +289,32 @@ export function renderMasuk(root, d) {
       var idx = (dNow.masuk || []).findIndex(function (x) { return x.id === editItem.id; });
       if (idx >= 0) {
         var target = dNow.masuk[idx];
+        var beforeSnap = Object.assign({}, target);
         Object.assign(target, { tgl: tgl, by: skName, barcode: bc, sku: sku, nama: nama, ket: ket });
         target.lok = lok;
         target.exp = exp;
         target.qty = qty;
+        stampUpdateMetadata(target, beforeSnap, { actor: skName });
 
         if (exp) {
           syncMasukBatchQty(dNow, target);
         } else {
           dNow.batches = (dNow.batches || []).filter(function (b) { return b.masukId !== target.id; });
         }
+        recordAuditEvent(dNow, {
+          module: 'BARANG_MASUK',
+          action: 'UPDATE',
+          entityId: target.id,
+          entityLabel: (target.sku || '') + ' · ' + (target.nama || ''),
+          actor: skName,
+          summary: 'Edit Barang Masuk ' + (target.nama || target.sku) + ' (' + target.lok + ', Qty ' + target.qty + ')',
+          before: beforeSnap,
+          after: target
+        });
         writeWarehouseData(appState.W.cur, dNow);
         appState.masukEditId = '';
         playBeep(true);
-        showToast('Perubahan barang masuk disimpan', 'ok');
+        showToast('Perubahan barang masuk disimpan (' + (target.updated_at || formatWibDateTime()) + ' WIB)', 'ok');
         renderApp();
         return;
       }
@@ -295,7 +323,7 @@ export function renderMasuk(root, d) {
     }
 
     var newId = uid();
-    var createdRow = {
+    var createdRow = stampCreateMetadata({
       id: newId,
       tgl: tgl,
       barcode: bc,
@@ -313,7 +341,7 @@ export function renderMasuk(root, d) {
       ancanthoBy: '',
       ancanthoKet: '',
       ancanthoAt: ''
-    };
+    }, { actor: skName });
     dNow.masuk.push(createdRow);
 
     var expAlertHit = false;
@@ -321,20 +349,37 @@ export function renderMasuk(root, d) {
       syncMasukBatchQty(dNow, createdRow);
       expAlertHit = classifyExpiry(exp, dNow.expMonths || 7).isAlert;
     }
+    recordAuditEvent(dNow, {
+      module: 'BARANG_MASUK',
+      action: 'CREATE',
+      entityId: createdRow.id,
+      entityLabel: (createdRow.sku || '') + ' · ' + (createdRow.nama || ''),
+      actor: skName,
+      summary: 'Input Barang Masuk ' + createdRow.nama + ' (' + createdRow.lok + ', +' + createdRow.qty + ')',
+      after: createdRow
+    });
 
     writeWarehouseData(appState.W.cur, dNow);
     if (expAlertHit) {
       playBeep(false);
-      showToast('Tersimpan (+' + fmtNum(qty) + ' PCS) — PERHATIAN: Expire < ' + (dNow.expMonths || 7) + ' bulan!', 'warn');
+      showToast('Tersimpan (+' + fmtNum(qty) + ' PCS, ' + (createdRow.tx_at || formatWibDateTime()) + ' WIB) — PERHATIAN: Expire < ' + (dNow.expMonths || 7) + ' bulan!', 'warn');
     } else {
       playBeep(true);
-      showToast('Barang masuk dicatat oleh ' + skName + ' (+' + fmtNum(qty) + ' PCS)', 'ok');
+      showToast('Barang masuk dicatat oleh ' + skName + ' (+' + fmtNum(qty) + ' PCS · ' + (createdRow.tx_at || formatWibDateTime()) + ' WIB)', 'ok');
     }
     renderApp();
     setTimeout(function () {
       var nextBc = byId('in-bc');
       if (nextBc) nextBc.focus();
     }, 20);
+  });
+
+  root.querySelectorAll('[data-detail-masuk]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var id = b.getAttribute('data-detail-masuk');
+      var row = allMasuk.find(function (x) { return x.id === id; });
+      if (row) openTransactionDetailModal(row, { moduleLabel: 'BARANG MASUK' });
+    });
   });
 
   root.querySelectorAll('[data-edit-masuk]').forEach(function (b) {
@@ -434,9 +479,9 @@ export function renderMasuk(root, d) {
     copyBtn.addEventListener('click', function () {
       openCopyTSV(
         'Salin Barang Masuk',
-        ['PIC Stockkeeper', 'Tanggal', 'Barcode', 'SKU', 'Nama Barang', 'Lokasi', 'Expiry Date', 'Qty', 'Keterangan'],
+        ['Waktu (WIB)', 'Dibuat Oleh', 'Tanggal', 'Barcode', 'SKU', 'Nama Barang', 'Lokasi', 'Expiry Date', 'Qty', 'Terakhir Diubah (WIB)', 'Keterangan'],
         rowsSk.map(function (r) {
-          return [r.by, r.tgl, r.barcode, r.sku, r.nama, r.lok, r.exp, r.qty, r.ket || ''];
+          return [getRecordTxTimestamp(r), getRecordCreator(r), r.tgl, r.barcode, r.sku, r.nama, r.lok, r.exp, r.qty, getRecordUpdatedTimestamp(r), r.ket || ''];
         })
       );
     });

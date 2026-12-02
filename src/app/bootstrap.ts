@@ -1,3 +1,4 @@
+import { startLiveWibClockTicker, syncLiveWibClockElements } from './core/auditTimestamp.ts';
 import { computeWarehouseAnalysis } from './core/stockEngine.ts';
 import {
   curData,
@@ -36,6 +37,7 @@ import {
   openRoleModal,
 } from './ui/rbac.ts';
 import { renderKelolaGudang, renderMasterImpor, renderPengaturan } from './views/adminViews.ts';
+import { renderAuditTrail } from './views/auditView.ts';
 import { renderCycleCount } from './views/cycleCountView.ts';
 import { renderDashboard } from './views/dashboardView.ts';
 import { renderDefect, renderExpire } from './views/defectExpireView.ts';
@@ -63,6 +65,7 @@ const VIEW_RENDERERS: Record<string, ViewRenderer> = {
   semua: (root) => renderSemuaGudang(root),
   analitik: (root, d, an) => renderAnalitik(root, d, an),
   cek: (root, d, an) => renderCekData(root, d, an),
+  audit: (root, d, an) => renderAuditTrail(root, d, an),
   gudang: (root) => renderKelolaGudang(root),
   master: (root, d) => renderMasterImpor(root, d),
   pengaturan: (root, d) => renderPengaturan(root, d),
@@ -91,6 +94,7 @@ export function renderApp(): void {
 
   const renderer = VIEW_RENDERERS[appState.currentTab];
   if (renderer) renderer(root, d, an);
+  syncLiveWibClockElements();
 }
 
 function captureInitialHtmlSnapshot(): void {
@@ -247,5 +251,6 @@ export function bootWarehouseApp(): void {
     console.error(bootErr);
   }
 
+  startLiveWibClockTicker();
   void initAppAuthGate(false);
 }

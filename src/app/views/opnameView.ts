@@ -1,14 +1,16 @@
+import { filterActiveRecords, getRecordCreator, getRecordTxTimestamp, getRecordUpdatedTimestamp, parseWibDateTimeToMs, recordAuditEvent, stampCreateMetadata } from '../core/auditTimestamp.ts';
 import { findMasterByBarcode } from '../core/stockEngine.ts';
 import { curData, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { openCameraScanner, playBeep } from '../services/scannerService.ts';
 import { appState, renderApp } from '../state/store.ts';
-import { confirmDialog, pageHeaderHtml, showToast } from '../ui/feedback.ts';
+import { confirmDialog, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { esc, fmtNum, normBarcode, normLoc, normSku, parseDate, parseQty, todayISO, uid } from '../utils/format.ts';
 import { byId, targetEl } from '../utils/dom.ts';
 
 // === HALAMAN 6: OPNAME ===
 let opnameSelectedLoc = '';
 export function renderOpname(root, d, an) {
+  var activeMaster = filterActiveRecords(d.master);
   var locs = Array.from<string>(new Set(d.lokasi.map(normLoc).concat(an.rows.map(function (r) { return r.lok; })))).sort();
   if (!opnameSelectedLoc && locs.length > 0) opnameSelectedLoc = locs[0];
 
@@ -52,6 +54,42 @@ export function renderOpname(root, d, an) {
   }
   html += '</div>';
 
+  var opnameHistory: Array<{ raw: any; arah: 'Masuk (+)' | 'Keluar (-)' }> = [];
+  filterActiveRecords(d.masuk).forEach(function (r) {
+    if (String(r.ket || '').toUpperCase().indexOf('OPNAME') >= 0) opnameHistory.push({ raw: r, arah: 'Masuk (+)' });
+  });
+  filterActiveRecords(d.keluar).forEach(function (r) {
+    if (String(r.ket || '').toUpperCase().indexOf('OPNAME') >= 0) opnameHistory.push({ raw: r, arah: 'Keluar (-)' });
+  });
+  opnameHistory.sort(function (a, b) {
+    return (parseWibDateTimeToMs(b.raw.tx_at || b.raw.created_at || b.raw.tgl) - parseWibDateTimeToMs(a.raw.tx_at || a.raw.created_at || a.raw.tgl)) ||
+      String(b.raw.tgl || '').localeCompare(String(a.raw.tgl || ''));
+  });
+  var shownOpHistory = opnameHistory.slice(0, 50);
+
+  html += '<div class="card"><div class="card-header"><h2 class="card-title">Riwayat Penyesuaian Opname Terbaru</h2><span class="badge badge-neutral">' + fmtNum(opnameHistory.length) + ' penyesuaian</span></div>';
+  if (shownOpHistory.length === 0) {
+    html += '<p class="muted" style="margin:0">Belum ada penyesuaian OPNAME tercatat.</p>';
+  } else {
+    html += '<div class="table-wrap" style="max-height:320px"><table><thead><tr><th>Waktu (WIB)</th><th>Arah</th><th>Lokasi</th><th>SKU</th><th>Nama Produk</th><th class="right">Selisih</th><th>Dibuat Oleh</th><th>Diubah (WIB)</th><th class="right">Aksi</th></tr></thead><tbody>';
+    shownOpHistory.forEach(function (entry, histIdx) {
+      var r = entry.raw;
+      html += '<tr>' +
+        '<td class="mono ts-cell">' + esc(getRecordTxTimestamp(r)) + '</td>' +
+        '<td><span class="badge ' + (entry.arah === 'Masuk (+)' ? 'badge-ok' : 'badge-warn') + '">' + entry.arah + '</span></td>' +
+        '<td><span class="masuk-loc-pill">' + esc(r.lok || '-') + '</span></td>' +
+        '<td class="mono">' + esc(r.sku || '-') + '</td>' +
+        '<td>' + esc(r.nama || '-') + '</td>' +
+        '<td class="right num"><strong>' + (entry.arah === 'Masuk (+)' ? '+' : '-') + fmtNum(r.qty) + '</strong></td>' +
+        '<td>' + esc(getRecordCreator(r)) + '</td>' +
+        '<td class="mono ts-cell">' + esc(getRecordUpdatedTimestamp(r)) + '</td>' +
+        '<td class="right"><button type="button" class="btn btn-sm" data-detail-opname="' + histIdx + '">Detail</button></td>' +
+        '</tr>';
+    });
+    html += '</tbody></table></div>';
+  }
+  html += '</div>';
+
   root.innerHTML = html;
 
   function updateOpDiff(idx, fisVal) {
@@ -67,7 +105,7 @@ export function renderOpname(root, d, an) {
   function handleOpnameScan(rawCode) {
     var bc = normBarcode(rawCode);
     if (!bc) return;
-    var mf = findMasterByBarcode(d.master, bc);
+    var mf = findMasterByBarcode(activeMaster, bc);
     var skuTarget = mf ? normSku(mf.sku) : normSku(bc);
     var hitIdx = -1;
     for (var i = 0; i < itemsAtLoc.length; i++) {
@@ -165,15 +203,29 @@ export function renderOpname(root, d, an) {
         adjustments.forEach(function (adj) {
           var it = adj.item;
           if (adj.diff > 0) {
-            dNow.masuk.push({
+            var adjIn = stampCreateMetadata({
               id: uid(), tgl: tgl, barcode: it.barcode, sku: it.sku, nama: it.nama, lok: it.lok,
               qty: adj.diff, ket: 'OPNAME', by: appState.W.user, n: 1
             });
+            dNow.masuk.push(adjIn);
           } else {
-            dNow.keluar.push({
+            var adjOut = stampCreateMetadata({
               id: uid(), tgl: tgl, barcode: it.barcode, sku: it.sku, nama: it.nama, lok: it.lok,
               qty: Math.abs(adj.diff), ket: 'OPNAME', by: appState.W.user, n: 1
             });
+            dNow.keluar.push(adjOut);
+          }
+        });
+        recordAuditEvent(dNow, {
+          module: 'OPNAME',
+          action: 'ADJUST_OPNAME',
+          entityId: 'opname_' + opnameSelectedLoc + '_' + tgl,
+          entityLabel: opnameSelectedLoc + ' (' + adjustments.length + ' item)',
+          summary: 'Terapkan ' + adjustments.length + ' penyesuaian Stock Opname di lokasi ' + opnameSelectedLoc,
+          after: {
+            lok: opnameSelectedLoc,
+            tgl: tgl,
+            items: adjustments.map(function (a) { return { sku: a.item.sku, nama: a.item.nama, diff: a.diff }; })
           }
         });
         writeWarehouseData(appState.W.cur, dNow);
@@ -182,5 +234,18 @@ export function renderOpname(root, d, an) {
       },
       false
     );
+  });
+
+  root.querySelectorAll('[data-detail-opname]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var histIdx = Number(b.getAttribute('data-detail-opname'));
+      var entry = shownOpHistory[histIdx];
+      if (entry && entry.raw) {
+        openTransactionDetailModal(entry.raw, {
+          moduleLabel: 'STOCK OPNAME',
+          extraFields: [{ label: 'Arah Penyesuaian', value: entry.arah }]
+        });
+      }
+    });
   });
 }

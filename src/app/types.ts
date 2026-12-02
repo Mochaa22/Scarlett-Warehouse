@@ -25,6 +25,9 @@ export interface WarehouseData {
   batches: any[];
   cycleCounts: any[];
   inboundRegister: any[];
+  auditLogs?: any[];
+  lokasiMeta?: Record<string, any>;
+  supplierMeta?: Record<string, any>;
   cutoff: string;
   min: number;
   mode: string;

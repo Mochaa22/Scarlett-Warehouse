@@ -1,3 +1,16 @@
+import {
+  filterActiveRecords,
+  formatLegacyOrWibTimestamp,
+  getCurrentActorName,
+  getRecordCreator,
+  getRecordTxTimestamp,
+  getRecordUpdatedTimestamp,
+  getRecordUpdater,
+  isRecordDeleted,
+  recordAuditEvent,
+  stampCreateMetadata,
+  stampUpdateMetadata,
+} from '../core/auditTimestamp.ts';
 import { computeCycleSessionMetrics, getMasukInboundMatch, isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
 import { normalizeSuratJalanRecord } from '../core/suratJalan.ts';
 import { computeWarehouseAnalysis, findMasterByBarcode, validateKeluarItem } from '../core/stockEngine.ts';
@@ -85,6 +98,7 @@ export function importWorkbookToActive(file: File) {
           if (sku || bc) {
             var mObj: Record<string, any> = { barcode: bc, sku: sku, nama: nama };
             if (kat) mObj.kategori = kat;
+            stampCreateMetadata(mObj);
             listM.push(mObj);
           }
         }
@@ -96,12 +110,16 @@ export function importWorkbookToActive(file: File) {
       var sLok = findSheet(wb, 'Master Lokasi');
       if (sLok) {
         var aoaL = sheetToAoA(sLok);
-        var setL = new Set();
+        var setL = new Set<string>();
         for (var iL = 2; iL < aoaL.length; iL++) {
           var valL = normLoc((aoaL[iL] || [])[2]);
           if (valL) setL.add(valL);
         }
         d.lokasi = Array.from(setL);
+        d.lokasiMeta = d.lokasiMeta || {};
+        d.lokasi.forEach(function (lk: string) {
+          d.lokasiMeta[lk] = stampCreateMetadata({ lokasi: lk });
+        });
         summary.push('Master Lokasi: ' + d.lokasi.length + ' lokasi');
       }
 
@@ -129,7 +147,7 @@ export function importWorkbookToActive(file: File) {
           var namaO = String(rO[6] || '').trim();
           var qtyO = parseQty(rO[7]);
           if (!lokO && !skuO) continue;
-          if (lokO && skuO) listO.push({ lok: lokO, barcode: bcO, sku: skuO, nama: namaO, qty: qtyO });
+          if (lokO && skuO) listO.push(stampCreateMetadata({ lok: lokO, barcode: bcO, sku: skuO, nama: namaO, qty: qtyO }));
         }
         d.opening = listO;
         summary.push('OPENING_GP1_30SEP: ' + listO.length + ' baris');
@@ -148,7 +166,7 @@ export function importWorkbookToActive(file: File) {
           var namaA = String(rA[6] || '').trim();
           var qtyA = parseQty(rA[7]);
           if (!lokA && !skuA) continue;
-          if (lokA && skuA) listA.push({ lok: lokA, barcode: bcA, sku: skuA, nama: namaA, qty: qtyA });
+          if (lokA && skuA) listA.push(stampCreateMetadata({ lok: lokA, barcode: bcA, sku: skuA, nama: namaA, qty: qtyA }));
         }
         d.allstock = listA;
         summary.push('ALL STOCK: ' + listA.length + ' baris');
@@ -177,7 +195,7 @@ export function importWorkbookToActive(file: File) {
           var batchI = detIn.cols.batch != null ? String(rowI[detIn.cols.batch] || '').trim().toUpperCase() : '';
           var ketI = detIn.cols.ket != null ? String(rowI[detIn.cols.ket] || '').trim() : '';
           var byI = detIn.cols.by != null ? String(rowI[detIn.cols.by] || '').trim() : '';
-          listIn.push({
+          listIn.push(stampCreateMetadata({
             id: uid(),
             tgl: tglI,
             barcode: bcI,
@@ -190,10 +208,10 @@ export function importWorkbookToActive(file: File) {
             ket: ketI,
             by: byI,
             n: 0
-          });
+          }, { actor: byI || getCurrentActorName() }));
           if (expI && qtyI > 0) {
             d.batches = d.batches || [];
-            d.batches.push({
+            d.batches.push(stampCreateMetadata({
               id: uid(),
               tglMasuk: tglI || todayISO(),
               lok: lokI,
@@ -206,7 +224,7 @@ export function importWorkbookToActive(file: File) {
               status: 'AKTIF',
               ket: ketI || 'Impor Barang Masuk',
               by: byI || appState.W.user
-            });
+            }, { actor: byI || getCurrentActorName() }));
           }
         }
         d.masuk = listIn;
@@ -232,7 +250,8 @@ export function importWorkbookToActive(file: File) {
             var mOut = findMasterByBarcode(d.master, bcK);
             if (mOut) { skuK = normSku(mOut.sku); if (!namaK) namaK = mOut.nama; }
           }
-          listOut.push({
+          var byOut = detOut.cols.by != null ? String(rowK[detOut.cols.by] || '').trim() : '';
+          listOut.push(stampCreateMetadata({
             id: uid(),
             tgl: tglK,
             barcode: bcK,
@@ -241,9 +260,9 @@ export function importWorkbookToActive(file: File) {
             lok: lokK,
             qty: qtyK,
             ket: detOut.cols.ket != null ? String(rowK[detOut.cols.ket] || '').trim() : '',
-            by: detOut.cols.by != null ? String(rowK[detOut.cols.by] || '').trim() : '',
+            by: byOut,
             n: 0
-          });
+          }, { actor: byOut || getCurrentActorName() }));
         }
         d.keluar = listOut;
         summary.push('Barang Keluar: ' + listOut.length + ' baris');
@@ -265,7 +284,8 @@ export function importWorkbookToActive(file: File) {
           var keP = normLoc(rowP[detMv.cols.ke != null ? detMv.cols.ke : 8]);
           var qtyP = parseQty(rowP[detMv.cols.qty]);
           if (!tglP && !skuP && !qtyP) continue;
-          listMv.push({
+          var byMove = detMv.cols.by != null ? String(rowP[detMv.cols.by] || '').trim() : '';
+          listMv.push(stampCreateMetadata({
             id: uid(),
             tgl: tglP,
             dari: dariP,
@@ -275,9 +295,9 @@ export function importWorkbookToActive(file: File) {
             nama: namaP,
             exp: detMv.cols.exp != null ? parseExpDate(rowP[detMv.cols.exp]) : '',
             qty: qtyP,
-            by: detMv.cols.by != null ? String(rowP[detMv.cols.by] || '').trim() : '',
+            by: byMove,
             n: 0
-          });
+          }, { actor: byMove || getCurrentActorName() }));
         }
         d.pindah = listMv;
         summary.push('Perpindahan Lokasi: ' + listMv.length + ' baris');
@@ -303,7 +323,8 @@ export function importWorkbookToActive(file: File) {
             if (mE) { skuE = normSku(mE.sku); if (!namaE) namaE = mE.nama; }
           }
           if (expDate) {
-            listExp.push({
+            var byExp = detExp.cols.by != null ? String(rowE[detExp.cols.by] || '').trim() : '';
+            listExp.push(stampCreateMetadata({
               id: uid(),
               tglMasuk: todayISO(),
               lok: lokE,
@@ -315,8 +336,8 @@ export function importWorkbookToActive(file: File) {
               qty: qtyE > 0 ? qtyE : 1,
               status: 'AKTIF',
               ket: detExp.cols.ket != null ? String(rowE[detExp.cols.ket] || '').trim() : '',
-              by: detExp.cols.by != null ? String(rowE[detExp.cols.by] || '').trim() : ''
-            });
+              by: byExp
+            }, { actor: byExp || getCurrentActorName() }));
           }
         }
         d.batches = listExp;
@@ -342,7 +363,8 @@ export function importWorkbookToActive(file: File) {
             var mD = findMasterByBarcode(d.master, bcD);
             if (mD) { skuD = normSku(mD.sku); if (!namaD) namaD = mD.nama; }
           }
-          listDef.push({
+          var byDef = detDef.cols.by != null ? String(rowD[detDef.cols.by] || '').trim() : '';
+          listDef.push(stampCreateMetadata({
             id: uid(),
             tgl: tglD,
             barcode: bcD,
@@ -357,9 +379,9 @@ export function importWorkbookToActive(file: File) {
             batch: detDef.cols.batch != null ? String(rowD[detDef.cols.batch] || '').trim().toUpperCase() : '',
             exp: detDef.cols.exp != null ? parseExpDate(rowD[detDef.cols.exp]) : '',
             potongStok: false,
-            by: detDef.cols.by != null ? String(rowD[detDef.cols.by] || '').trim() : '',
+            by: byDef,
             n: 0
-          });
+          }, { actor: byDef || getCurrentActorName() }));
         }
         d.defect = listDef;
         summary.push('Barang Defect: ' + listDef.length + ' baris');
@@ -369,6 +391,15 @@ export function importWorkbookToActive(file: File) {
         showToast('Tidak ada sheet standar yang dikenali di file tersebut.', 'warn');
         return;
       }
+      recordAuditEvent(d, {
+        module: 'IMPORT_XLSX',
+        action: 'BULK_IMPORT',
+        entityId: file.name,
+        entityLabel: file.name,
+        summary: 'Impor file Excel "' + file.name + '": ' + summary.join(', '),
+        before: null,
+        after: { file: file.name, summary: summary }
+      });
       writeWarehouseData(appState.W.cur, d);
       window.__lastImportSummary = summary;
       showToast('Impor .xlsx selesai ke ' + getWhMeta(appState.W.cur).nama, 'ok');
@@ -416,8 +447,9 @@ export function parseDelimitedLines(text) {
 export function syncMasukBatchQty(dNow, row) {
   if (!row || !row.exp) return;
   dNow.batches = dNow.batches || [];
-  var bIdx = dNow.batches.findIndex(function (b) { return b.masukId === row.id; });
+  var bIdx = dNow.batches.findIndex(function (b) { return !isRecordDeleted(b) && b.masukId === row.id; });
   if (bIdx >= 0) {
+    var beforeBatch = Object.assign({}, dNow.batches[bIdx]);
     dNow.batches[bIdx].qty = row.qty;
     dNow.batches[bIdx].exp = row.exp;
     dNow.batches[bIdx].lok = row.lok;
@@ -426,8 +458,9 @@ export function syncMasukBatchQty(dNow, row) {
     dNow.batches[bIdx].sku = row.sku;
     dNow.batches[bIdx].nama = row.nama;
     dNow.batches[bIdx].by = row.by;
+    stampUpdateMetadata(dNow.batches[bIdx], beforeBatch, { actor: row.updated_by || row.by });
   } else {
-    dNow.batches.push({
+    dNow.batches.push(stampCreateMetadata({
       id: uid(),
       masukId: row.id,
       tglMasuk: row.tgl || todayISO(),
@@ -441,7 +474,7 @@ export function syncMasukBatchQty(dNow, row) {
       status: 'AKTIF',
       ket: row.ket || 'Dari Barang Masuk',
       by: row.by
-    });
+    }, { actor: row.created_by || row.by }));
   }
 }
 
@@ -518,12 +551,23 @@ export function exportAllDatabaseExcel() {
   var defectRows = [];
   var cycleRows = [];
   var inboundRows = [];
+  var auditLogRows = [];
 
   whList.forEach(function (wMeta) {
     var whName = wMeta.nama || wMeta.id;
     var d = readWarehouseData(wMeta.id);
     var an = computeWarehouseAnalysis(d);
-    var lookups = buildMasterLookups(d.master);
+    var activeMaster = filterActiveRecords(d.master);
+    var activeOpening = filterActiveRecords(d.opening);
+    var activeAllStock = filterActiveRecords(d.allstock);
+    var activeMasuk = filterActiveRecords(d.masuk);
+    var activeKeluar = filterActiveRecords(d.keluar);
+    var activePindah = filterActiveRecords(d.pindah);
+    var activeBatches = filterActiveRecords(d.batches);
+    var activeDefect = filterActiveRecords(d.defect);
+    var activeCycles = filterActiveRecords(d.cycleCounts);
+    var activeInbound = filterActiveRecords(d.inboundRegister);
+    var lookups = buildMasterLookups(activeMaster);
     var expMonths = Number(d.expMonths || 7);
 
     ringkasanRows.push([
@@ -536,16 +580,16 @@ export function exportAllDatabaseExcel() {
       expMonths,
       Number(an.stats.skuAktif || 0),
       Number(an.stats.totalPcs || 0),
-      (d.master || []).length,
+      activeMaster.length,
       (d.lokasi || []).length,
-      (d.opening || []).length + (d.allstock || []).length,
-      (d.masuk || []).length,
-      (d.keluar || []).length,
-      (d.pindah || []).length,
-      (d.batches || []).length,
-      (d.defect || []).length,
-      (d.cycleCounts || []).length,
-      (d.inboundRegister || []).length
+      activeOpening.length + activeAllStock.length,
+      activeMasuk.length,
+      activeKeluar.length,
+      activePindah.length,
+      activeBatches.length,
+      activeDefect.length,
+      activeCycles.length,
+      activeInbound.length
     ]);
 
     an.rows.slice().sort(function (a, b) {
@@ -567,34 +611,49 @@ export function exportAllDatabaseExcel() {
       ]);
     });
 
-    (d.master || []).forEach(function (m) {
+    activeMaster.forEach(function (m) {
       masterRows.push([
         whName,
         m.barcode || '',
         m.sku || '',
         m.nama || '',
-        inferProductCategory(m.nama, m.kategori)
+        inferProductCategory(m.nama, m.kategori),
+        getRecordTxTimestamp(m),
+        getRecordCreator(m),
+        getRecordUpdatedTimestamp(m),
+        getRecordUpdater(m)
       ]);
     });
 
+    var lokMetaMap = (d.lokasiMeta && typeof d.lokasiMeta === 'object') ? d.lokasiMeta : {};
     (d.lokasi || []).forEach(function (lok) {
-      lokasiRows.push([whName, normLoc(lok)]);
+      var lk = normLoc(lok);
+      var lm = lokMetaMap[lk] || null;
+      lokasiRows.push([
+        whName,
+        lk,
+        lm && lm.created_at ? formatLegacyOrWibTimestamp(lm.created_at) : '-',
+        lm && lm.created_by ? lm.created_by : '-',
+        lm && lm.updated_at ? formatLegacyOrWibTimestamp(lm.updated_at) : '-',
+        lm && lm.updated_by ? lm.updated_by : '-'
+      ]);
     });
 
-    (d.opening || []).forEach(function (o) {
-      stokAwalRows.push([whName, 'OPENING', o.lok || '', o.barcode || '', o.sku || '', o.nama || '', Number(o.qty || 0)]);
+    activeOpening.forEach(function (o) {
+      stokAwalRows.push([whName, 'OPENING', o.lok || '', o.barcode || '', o.sku || '', o.nama || '', Number(o.qty || 0), getRecordTxTimestamp(o), getRecordCreator(o)]);
     });
-    (d.allstock || []).forEach(function (a) {
-      stokAwalRows.push([whName, 'ALL STOCK', a.lok || '', a.barcode || '', a.sku || '', a.nama || '', Number(a.qty || 0)]);
+    activeAllStock.forEach(function (a) {
+      stokAwalRows.push([whName, 'ALL STOCK', a.lok || '', a.barcode || '', a.sku || '', a.nama || '', Number(a.qty || 0), getRecordTxTimestamp(a), getRecordCreator(a)]);
     });
 
-    (d.masuk || []).forEach(function (r) {
+    activeMasuk.forEach(function (r) {
       var isDone = isMasukAncanthoDone(r);
       var im = getMasukInboundMatch(r);
       masukRows.push([
         whName,
+        getRecordTxTimestamp(r),
         r.tgl || '',
-        r.by || '',
+        getRecordCreator(r),
         r.barcode || '',
         r.sku || '',
         r.nama || '',
@@ -606,19 +665,22 @@ export function exportAllDatabaseExcel() {
         im.hasInbound ? im.label : 'Belum Ada Inbound',
         isDone ? 'Done' : 'Menunggu Admin',
         r.ancanthoBy || '',
-        r.ancanthoAt || '',
+        r.ancanthoAt ? formatLegacyOrWibTimestamp(r.ancanthoAt, r.tgl) : '',
+        getRecordUpdatedTimestamp(r),
+        getRecordUpdater(r),
         r.ket || '',
         r.ancanthoKet || ''
       ]);
     });
 
-    (d.keluar || []).forEach(function (r) {
+    activeKeluar.forEach(function (r) {
       var isDone = isMasukAncanthoDone(r);
       var st = validateKeluarItem(r, d, an.stockMap, false);
       keluarRows.push([
         whName,
+        getRecordTxTimestamp(r),
         r.tgl || '',
-        r.by || '',
+        getRecordCreator(r),
         r.barcode || '',
         r.sku || '',
         r.nama || '',
@@ -628,17 +690,20 @@ export function exportAllDatabaseExcel() {
         st.text || '',
         isDone ? 'Done Transfer' : 'Menunggu Admin',
         r.ancanthoBy || '',
-        r.ancanthoAt || '',
+        r.ancanthoAt ? formatLegacyOrWibTimestamp(r.ancanthoAt, r.tgl) : '',
+        getRecordUpdatedTimestamp(r),
+        getRecordUpdater(r),
         r.ket || '',
         r.ancanthoKet || ''
       ]);
     });
 
-    (d.pindah || []).forEach(function (r) {
+    activePindah.forEach(function (r) {
       pindahRows.push([
         whName,
+        getRecordTxTimestamp(r),
         r.tgl || '',
-        r.by || '',
+        getRecordCreator(r),
         r.barcode || '',
         r.sku || '',
         r.nama || '',
@@ -646,14 +711,16 @@ export function exportAllDatabaseExcel() {
         r.ke || '',
         Number(r.qty || 0),
         r.exp || '',
+        getRecordUpdatedTimestamp(r),
         r.ket || ''
       ]);
     });
 
-    (d.batches || []).forEach(function (b) {
+    activeBatches.forEach(function (b) {
       var ei = b.exp ? classifyExpiry(b.exp, expMonths) : null;
       batchRows.push([
         whName,
+        getRecordTxTimestamp(b),
         b.tglMasuk || '',
         b.lok || '',
         b.barcode || '',
@@ -664,14 +731,16 @@ export function exportAllDatabaseExcel() {
         Number(b.qty || 0),
         b.status || 'AKTIF',
         ei ? ei.label : '',
-        b.by || '',
+        getRecordCreator(b),
+        getRecordUpdatedTimestamp(b),
         b.ket || ''
       ]);
     });
 
-    (d.defect || []).forEach(function (df) {
+    activeDefect.forEach(function (df) {
       defectRows.push([
         whName,
+        getRecordTxTimestamp(df),
         df.tgl || '',
         df.lok || '',
         df.barcode || '',
@@ -681,15 +750,16 @@ export function exportAllDatabaseExcel() {
         df.sumber || '',
         Number(df.qty || 0),
         df.status || 'KARANTINA',
-        df.by || '',
+        getRecordCreator(df),
+        getRecordUpdatedTimestamp(df),
         df.batch || '',
         df.exp || '',
         df.ket || ''
       ]);
     });
 
-    (d.cycleCounts || []).forEach(function (sess) {
-      var sm = computeCycleSessionMetrics(sess, d.cycleCounts);
+    activeCycles.forEach(function (sess) {
+      var sm = computeCycleSessionMetrics(sess, activeCycles);
       var sessStatus = sm.pendingItems === 0 && sm.totalItems > 0 ? 'Selesai' : 'Berjalan';
       (sm.rows || []).forEach(function (it) {
         cycleRows.push([
@@ -706,16 +776,20 @@ export function exportAllDatabaseExcel() {
           it.selisihHariIni === null ? '' : Number(it.selisihHariIni),
           it.selisihSebelumnya === null ? '' : Number(it.selisihSebelumnya),
           it.selisihTotal === null ? '' : Number(it.selisihTotal),
-          it.pic || sess.pic || '',
-          it.ket || ''
+          it.countedBy || it.assignedTo || '',
+          it.countedAt ? formatLegacyOrWibTimestamp(it.countedAt, sess.tgl) : getRecordTxTimestamp(it),
+          getRecordCreator(it),
+          getRecordUpdatedTimestamp(it),
+          it.catatan || ''
         ]);
       });
     });
 
-    (d.inboundRegister || []).forEach(function (rawIb) {
+    activeInbound.forEach(function (rawIb) {
       var ib = normalizeSuratJalanRecord(rawIb);
       inboundRows.push([
         whName,
+        getRecordTxTimestamp(ib),
         ib.tgl || '',
         ib.supplier || '',
         ib.po_delivery_number || ib.noDoc || '',
@@ -725,7 +799,26 @@ export function exportAllDatabaseExcel() {
         ib.sku || '',
         ib.nama || '',
         ib.exp || '',
-        Number(ib.qty || 0)
+        Number(ib.qty || 0),
+        getRecordCreator(ib),
+        getRecordUpdatedTimestamp(ib),
+        getRecordUpdater(ib)
+      ]);
+    });
+
+    (d.auditLogs || []).forEach(function (al) {
+      auditLogRows.push([
+        whName,
+        al.timestamp_wib || '',
+        al.module || '',
+        al.action || '',
+        al.actor || '',
+        al.role || '',
+        al.entityLabel || '',
+        al.summary || '',
+        al.source || 'client',
+        al.before ? JSON.stringify(al.before) : '',
+        al.after ? JSON.stringify(al.after) : ''
       ]);
     });
   });
@@ -746,68 +839,66 @@ export function exportAllDatabaseExcel() {
   ], stokAktifRows);
 
   appendNeatSheet(wb, usedNames, 'Master Barang', [
-    'Nama Gudang', 'Barcode', 'SKU', 'Nama Produk', 'Kategori'
+    'Nama Gudang', 'Barcode', 'SKU', 'Nama Produk', 'Kategori',
+    'Waktu Dibuat (WIB)', 'Dibuat Oleh', 'Terakhir Diubah (WIB)', 'Diubah Oleh'
   ], masterRows);
 
   appendNeatSheet(wb, usedNames, 'Master Lokasi', [
-    'Nama Gudang', 'Kode Lokasi'
+    'Nama Gudang', 'Kode Lokasi', 'Waktu Dibuat (WIB)', 'Dibuat Oleh', 'Terakhir Diubah (WIB)', 'Diubah Oleh'
   ], lokasiRows);
 
   appendNeatSheet(wb, usedNames, 'Stok Awal', [
-    'Nama Gudang', 'Sumber', 'Lokasi', 'Barcode', 'SKU', 'Nama Produk', 'Qty (PCS)'
+    'Nama Gudang', 'Sumber', 'Lokasi', 'Barcode', 'SKU', 'Nama Produk', 'Qty (PCS)', 'Waktu Input (WIB)', 'Dibuat Oleh'
   ], stokAwalRows);
 
-  appendNeatSheet(wb, usedNames, 'Barang Masuk', [
-    'Nama Gudang', 'Tanggal', 'PIC Stockkeeper', 'Barcode', 'SKU', 'Nama Barang', 'Lokasi',
-    'Expiry Date', 'Batch', 'Qty Stockkeeper', 'Stock Inbound', 'Status Match',
-    'Status Ancantho', 'Admin Ancantho', 'Waktu Done', 'Keterangan Stockkeeper', 'Keterangan Admin'
-  ], masukRows);
+  appendNeatSheet(wb, usedNames, 'Barang Masuk', MASUK_HEADERS, masukRows);
 
-  appendNeatSheet(wb, usedNames, 'Barang Keluar', [
-    'Nama Gudang', 'Tanggal', 'PIC Stockkeeper', 'Barcode', 'SKU', 'Nama Barang', 'Lokasi',
-    'Expiry Date', 'Qty Keluar', 'Status Validasi', 'Status Ancantho',
-    'Admin Ancantho', 'Waktu Done', 'Keterangan', 'Keterangan Admin'
-  ], keluarRows);
+  appendNeatSheet(wb, usedNames, 'Barang Keluar', KELUAR_HEADERS, keluarRows);
 
   appendNeatSheet(wb, usedNames, 'Perpindahan Lokasi', [
-    'Nama Gudang', 'Tanggal', 'PIC', 'Barcode', 'SKU', 'Nama Barang',
-    'Dari Lokasi', 'Ke Lokasi', 'Qty (PCS)', 'Expiry Date', 'Keterangan'
+    'Nama Gudang', 'Waktu Transaksi (WIB)', 'Tanggal', 'Dibuat Oleh', 'Barcode', 'SKU', 'Nama Barang',
+    'Dari Lokasi', 'Ke Lokasi', 'Qty (PCS)', 'Expiry Date', 'Terakhir Diubah (WIB)', 'Keterangan'
   ], pindahRows);
 
   appendNeatSheet(wb, usedNames, 'Batch & Expire', [
-    'Nama Gudang', 'Tanggal Masuk', 'Lokasi', 'Barcode', 'SKU', 'Nama Produk',
-    'Batch', 'Expiry Date', 'Qty (PCS)', 'Status', 'Info Expire', 'PIC', 'Keterangan'
+    'Nama Gudang', 'Waktu Input (WIB)', 'Tanggal Masuk', 'Lokasi', 'Barcode', 'SKU', 'Nama Produk',
+    'Batch', 'Expiry Date', 'Qty (PCS)', 'Status', 'Info Expire', 'Dibuat Oleh', 'Terakhir Diubah (WIB)', 'Keterangan'
   ], batchRows);
 
   appendNeatSheet(wb, usedNames, 'Defect & Karantina', [
-    'Nama Gudang', 'Tanggal', 'Lokasi', 'Barcode', 'SKU', 'Nama Produk',
-    'Jenis / Alasan', 'Sumber', 'Qty (PCS)', 'Status', 'PIC', 'Batch', 'Expiry Date', 'Keterangan'
+    'Nama Gudang', 'Waktu (WIB)', 'Tanggal', 'Lokasi', 'Barcode', 'SKU', 'Nama Produk',
+    'Jenis / Alasan', 'Sumber', 'Qty (PCS)', 'Status', 'Dibuat Oleh', 'Terakhir Diubah (WIB)', 'Batch', 'Expiry Date', 'Keterangan'
   ], defectRows);
 
   appendNeatSheet(wb, usedNames, 'Cycle Count', [
     'Nama Gudang', 'Tanggal Sesi', 'ID Sesi', 'Status Sesi', 'SKU', 'Barcode',
     'Nama Produk', 'Lokasi', 'Stok WMS', 'Stok Fisik', 'Selisih Hari Ini',
-    'Selisih Sebelumnya', 'Selisih Total', 'PIC Hitung', 'Catatan'
+    'Selisih Sebelumnya', 'Selisih Total', 'Petugas Hitung', 'Waktu Hitung (WIB)', 'Dibuat Oleh', 'Terakhir Diubah (WIB)', 'Catatan'
   ], cycleRows);
 
   appendNeatSheet(wb, usedNames, 'Surat Jalan Inbound', [
-    'Nama Gudang', 'Tanggal', 'Supplier', 'No. PO / Surat Jalan', 'Plat Nomor Kendaraan', 'Nama Driver',
-    'Barcode', 'SKU', 'Nama Barang', 'Expired Date', 'Total Qty'
+    'Nama Gudang', 'Waktu Input (WIB)', 'Tanggal', 'Supplier', 'No. PO / Surat Jalan', 'Plat Nomor Kendaraan', 'Nama Driver',
+    'Barcode', 'SKU', 'Nama Barang', 'Expired Date', 'Total Qty', 'Dibuat Oleh', 'Terakhir Diubah (WIB)', 'Diubah Oleh'
   ], inboundRows);
+
+  appendNeatSheet(wb, usedNames, 'Riwayat Aktivitas', [
+    'Nama Gudang', 'Waktu (WIB)', 'Modul', 'Aksi', 'Actor', 'Role', 'Objek / Label', 'Ringkasan', 'Sumber', 'Sebelum', 'Sesudah'
+  ], auditLogRows);
 
   var filename = 'Scarlett-Warehouse-Database-' + todayISO() + '.xlsx';
   XLSX.writeFile(wb, filename);
-  showToast('Database Excel (.xlsx) diunduh: ' + whList.length + ' gudang, 12 sheet rapi', 'ok');
+  showToast('Database Excel (.xlsx) diunduh: ' + whList.length + ' gudang, 13 sheet rapi', 'ok');
 }
 
 function buildMasukExcelRows(whName: string, rows: any[], matchFn?: (r: any) => any) {
-  return (rows || []).map(function (r) {
+  return filterActiveRecords(rows).map(function (r) {
     var isDone = isMasukAncanthoDone(r);
     var im = matchFn ? matchFn(r) : getMasukInboundMatch(r);
     return [
       whName,
+      getRecordTxTimestamp(r),
       r.tgl || '',
-      r.by || '',
+      getRecordCreator(r),
       r.barcode || '',
       r.sku || '',
       r.nama || '',
@@ -819,7 +910,9 @@ function buildMasukExcelRows(whName: string, rows: any[], matchFn?: (r: any) => 
       im.hasInbound ? im.label : 'Belum Ada Inbound',
       isDone ? 'Done' : 'Menunggu Admin',
       r.ancanthoBy || '',
-      r.ancanthoAt || '',
+      r.ancanthoAt ? formatLegacyOrWibTimestamp(r.ancanthoAt, r.tgl) : '',
+      getRecordUpdatedTimestamp(r),
+      getRecordUpdater(r),
       r.ket || '',
       r.ancanthoKet || ''
     ];
@@ -827,13 +920,14 @@ function buildMasukExcelRows(whName: string, rows: any[], matchFn?: (r: any) => 
 }
 
 function buildKeluarExcelRows(whName: string, d: any, an: any, rows: any[]) {
-  return (rows || []).map(function (r) {
+  return filterActiveRecords(rows).map(function (r) {
     var isDone = isMasukAncanthoDone(r);
     var st = validateKeluarItem(r, d, an.stockMap, false);
     return [
       whName,
+      getRecordTxTimestamp(r),
       r.tgl || '',
-      r.by || '',
+      getRecordCreator(r),
       r.barcode || '',
       r.sku || '',
       r.nama || '',
@@ -843,7 +937,9 @@ function buildKeluarExcelRows(whName: string, d: any, an: any, rows: any[]) {
       st.text || '',
       isDone ? 'Done Transfer' : 'Menunggu Admin',
       r.ancanthoBy || '',
-      r.ancanthoAt || '',
+      r.ancanthoAt ? formatLegacyOrWibTimestamp(r.ancanthoAt, r.tgl) : '',
+      getRecordUpdatedTimestamp(r),
+      getRecordUpdater(r),
       r.ket || '',
       r.ancanthoKet || ''
     ];
@@ -851,15 +947,15 @@ function buildKeluarExcelRows(whName: string, d: any, an: any, rows: any[]) {
 }
 
 const MASUK_HEADERS = [
-  'Nama Gudang', 'Tanggal', 'PIC Stockkeeper', 'Barcode', 'SKU', 'Nama Barang', 'Lokasi',
+  'Nama Gudang', 'Waktu Transaksi (WIB)', 'Tanggal', 'Dibuat Oleh', 'Barcode', 'SKU', 'Nama Barang', 'Lokasi',
   'Expiry Date', 'Batch', 'Qty Stockkeeper', 'Stock Inbound', 'Status Match',
-  'Status Ancantho', 'Admin Ancantho', 'Waktu Done', 'Keterangan Stockkeeper', 'Keterangan Admin'
+  'Status Ancantho', 'Admin Ancantho', 'Waktu Done (WIB)', 'Terakhir Diubah (WIB)', 'Diubah Oleh', 'Keterangan Stockkeeper', 'Keterangan Admin'
 ];
 
 const KELUAR_HEADERS = [
-  'Nama Gudang', 'Tanggal', 'PIC Stockkeeper', 'Barcode', 'SKU', 'Nama Barang', 'Lokasi',
+  'Nama Gudang', 'Waktu Transaksi (WIB)', 'Tanggal', 'Dibuat Oleh', 'Barcode', 'SKU', 'Nama Barang', 'Lokasi',
   'Expiry Date', 'Qty Keluar', 'Status Validasi', 'Status Ancantho',
-  'Admin Ancantho', 'Waktu Done', 'Keterangan', 'Keterangan Admin'
+  'Admin Ancantho', 'Waktu Done (WIB)', 'Terakhir Diubah (WIB)', 'Diubah Oleh', 'Keterangan', 'Keterangan Admin'
 ];
 
 export function exportFilteredInboundExcel(whName: string, rows: any[], opts?: { label?: string; slug?: string }) {
@@ -909,18 +1005,21 @@ export function exportFilteredSuratJalanExcel(
     showToast('Pustaka Excel (SheetJS) belum termuat. Periksa koneksi lalu muat ulang halaman.', 'err');
     return;
   }
-  if ((!queueRows || queueRows.length === 0) && (!registerRows || registerRows.length === 0)) {
+  var activeQueueRows = filterActiveRecords(queueRows);
+  var activeRegisterRows = filterActiveRecords(registerRows);
+  if (activeQueueRows.length === 0 && activeRegisterRows.length === 0) {
     showToast('Tidak ada data Surat Jalan yang sesuai filter untuk diunduh', 'warn');
     return;
   }
   var wb = XLSX.utils.book_new();
   var usedNames = Object.create(null);
 
-  if (queueRows && queueRows.length > 0) {
-    var qData = queueRows.map(function (r) {
+  if (activeQueueRows.length > 0) {
+    var qData = activeQueueRows.map(function (r) {
       var im = adminMatchFn(r);
       return [
         whName,
+        getRecordTxTimestamp(r),
         r.tgl || '',
         im.supplier || r.supplier || '',
         im.po_delivery_number || r.po_delivery_number || im.noDoc || r.noDoc || '',
@@ -935,25 +1034,28 @@ export function exportFilteredSuratJalanExcel(
         im.hasInbound ? Number(im.inboundQty || 0) : '',
         im.label || '',
         isMasukAncanthoDone(r) ? 'Done' : 'Menunggu Admin',
-        r.by || '',
+        getRecordCreator(r),
         r.ancanthoBy || '',
-        r.ancanthoAt || '',
+        r.ancanthoAt ? formatLegacyOrWibTimestamp(r.ancanthoAt, r.tgl) : '',
+        getRecordUpdatedTimestamp(r),
+        getRecordUpdater(r),
         r.ancanthoKet || ''
       ];
     });
     appendNeatSheet(wb, usedNames, 'Antrean Surat Jalan', [
-      'Nama Gudang', 'Tanggal', 'Supplier', 'No. PO / Surat Jalan', 'Plat Nomor Kendaraan', 'Nama Driver',
+      'Nama Gudang', 'Waktu Transaksi (WIB)', 'Tanggal', 'Supplier', 'No. PO / Surat Jalan', 'Plat Nomor Kendaraan', 'Nama Driver',
       'Barcode', 'SKU', 'Nama Barang', 'Lokasi', 'Expired Date',
       'Qty Stockkeeper', 'Qty Surat Jalan', 'Status Match', 'Status Ancantho',
-      'PIC Stockkeeper', 'Admin Penginput', 'Waktu Done', 'Keterangan Admin'
+      'Dibuat Oleh', 'Admin Penginput', 'Waktu Done (WIB)', 'Terakhir Diubah (WIB)', 'Diubah Oleh', 'Keterangan Admin'
     ], qData);
   }
 
-  if (registerRows && registerRows.length > 0) {
-    var rData = registerRows.map(function (rawIb) {
+  if (activeRegisterRows.length > 0) {
+    var rData = activeRegisterRows.map(function (rawIb) {
       var ib = normalizeSuratJalanRecord(rawIb);
       return [
         whName,
+        getRecordTxTimestamp(ib),
         ib.tgl || '',
         ib.supplier || '',
         ib.po_delivery_number || ib.noDoc || '',
@@ -963,19 +1065,22 @@ export function exportFilteredSuratJalanExcel(
         ib.sku || '',
         ib.nama || '',
         ib.exp || '',
-        Number(ib.qty || 0)
+        Number(ib.qty || 0),
+        getRecordCreator(ib),
+        getRecordUpdatedTimestamp(ib),
+        getRecordUpdater(ib)
       ];
     });
     appendNeatSheet(wb, usedNames, 'Register Surat Jalan', [
-      'Nama Gudang', 'Tanggal', 'Supplier', 'No. PO / Surat Jalan', 'Plat Nomor Kendaraan', 'Nama Driver',
-      'Barcode', 'SKU', 'Nama Barang', 'Expired Date', 'Total Qty'
+      'Nama Gudang', 'Waktu Input (WIB)', 'Tanggal', 'Supplier', 'No. PO / Surat Jalan', 'Plat Nomor Kendaraan', 'Nama Driver',
+      'Barcode', 'SKU', 'Nama Barang', 'Expired Date', 'Total Qty', 'Dibuat Oleh', 'Terakhir Diubah (WIB)', 'Diubah Oleh'
     ], rData);
   }
 
   var slug = (opts && opts.slug) || todayISO();
   var filename = 'Laporan-Surat-Jalan-' + slug + '.xlsx';
   XLSX.writeFile(wb, filename);
-  var totalCount = (queueRows ? queueRows.length : 0) + (registerRows ? registerRows.length : 0);
+  var totalCount = activeQueueRows.length + activeRegisterRows.length;
   showToast('Excel Surat Jalan diunduh (' + totalCount + ' baris' + (opts && opts.label ? ' · ' + opts.label : '') + ')', 'ok');
 }
 
@@ -1015,7 +1120,9 @@ export function exportUnifiedReportExcel(opts: {
   }
 
   // 'all' => gabungkan riwayat Inbound & Outbound sesuai filter yang tampil
-  var totalRows = opts.inboundRows.length + opts.outboundRows.length;
+  var activeIn = filterActiveRecords(opts.inboundRows);
+  var activeOut = filterActiveRecords(opts.outboundRows);
+  var totalRows = activeIn.length + activeOut.length;
   if (totalRows === 0) {
     showToast('Tidak ada data Inbound / Outbound yang sesuai filter untuk diunduh', 'warn');
     return;
@@ -1025,9 +1132,10 @@ export function exportUnifiedReportExcel(opts: {
   var usedNames = Object.create(null);
 
   var combinedRows: any[] = [];
-  opts.inboundRows.forEach(function (r) {
+  activeIn.forEach(function (r) {
     combinedRows.push([
       opts.whName,
+      getRecordTxTimestamp(r),
       r.tgl || '',
       'INBOUND (Barang Masuk)',
       r.barcode || '',
@@ -1037,14 +1145,16 @@ export function exportUnifiedReportExcel(opts: {
       r.exp || '',
       Number(r.qty || 0),
       isMasukAncanthoDone(r) ? 'Done' : 'Menunggu Admin',
-      r.by || '',
+      getRecordCreator(r),
       r.ancanthoBy || '',
+      getRecordUpdatedTimestamp(r),
       r.ket || r.ancanthoKet || ''
     ]);
   });
-  opts.outboundRows.forEach(function (r) {
+  activeOut.forEach(function (r) {
     combinedRows.push([
       opts.whName,
+      getRecordTxTimestamp(r),
       r.tgl || '',
       'OUTBOUND (Barang Keluar)',
       r.barcode || '',
@@ -1054,26 +1164,27 @@ export function exportUnifiedReportExcel(opts: {
       r.exp || '',
       Number(r.qty || 0),
       isMasukAncanthoDone(r) ? 'Done Transfer' : 'Menunggu Admin',
-      r.by || '',
+      getRecordCreator(r),
       r.ancanthoBy || '',
+      getRecordUpdatedTimestamp(r),
       r.ket || r.ancanthoKet || ''
     ]);
   });
   combinedRows.sort(function (a, b) {
-    return String(b[1] || '').localeCompare(String(a[1] || ''));
+    return String(b[2] || '').localeCompare(String(a[2] || ''));
   });
 
   appendNeatSheet(wb, usedNames, 'Inbound & Outbound', [
-    'Nama Gudang', 'Tanggal', 'Kategori', 'Barcode', 'SKU', 'Nama Barang',
+    'Nama Gudang', 'Waktu Transaksi (WIB)', 'Tanggal', 'Kategori', 'Barcode', 'SKU', 'Nama Barang',
     'Lokasi', 'Expiry Date', 'Jumlah (PCS)', 'Status Ancantho',
-    'PIC Stockkeeper', 'Admin Penginput', 'Keterangan'
+    'Dibuat Oleh', 'Admin Penginput', 'Terakhir Diubah (WIB)', 'Keterangan'
   ], combinedRows);
 
-  if (opts.inboundRows.length > 0) {
-    appendNeatSheet(wb, usedNames, 'Barang Masuk (Inbound)', MASUK_HEADERS, buildMasukExcelRows(opts.whName, opts.inboundRows, opts.adminMatchFn));
+  if (activeIn.length > 0) {
+    appendNeatSheet(wb, usedNames, 'Barang Masuk (Inbound)', MASUK_HEADERS, buildMasukExcelRows(opts.whName, activeIn, opts.adminMatchFn));
   }
-  if (opts.outboundRows.length > 0) {
-    appendNeatSheet(wb, usedNames, 'Barang Keluar (Outbound)', KELUAR_HEADERS, buildKeluarExcelRows(opts.whName, opts.d, opts.an, opts.outboundRows));
+  if (activeOut.length > 0) {
+    appendNeatSheet(wb, usedNames, 'Barang Keluar (Outbound)', KELUAR_HEADERS, buildKeluarExcelRows(opts.whName, opts.d, opts.an, activeOut));
   }
 
   var filename = 'Laporan-Inbound-Outbound-' + slug + '.xlsx';

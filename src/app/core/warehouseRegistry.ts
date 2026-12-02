@@ -3,6 +3,7 @@ import { syncAppAuthStatus } from '../ui/authGate.ts';
 import { showToast } from '../ui/feedback.ts';
 import { waitForCloudBridge } from '../ui/rbac.ts';
 import { defaultCutoffISO, normBarcode, normLoc, normSku } from '../utils/format.ts';
+import { getCurrentActorName, parseWibDateTimeToMs, reconcileMutationsAndAuditLogs, trimAuditLogs } from './auditTimestamp.ts';
 import { migrateLegacySuratJalanList } from './suratJalan.ts';
 
 export function loadRegistry() {
@@ -62,6 +63,9 @@ export function defaultWhData() {
     batches: [],
     cycleCounts: [],
     inboundRegister: [],
+    auditLogs: [],
+    lokasiMeta: {},
+    supplierMeta: {},
     cutoff: defaultCutoffISO(),
     min: 10,
     mode: 'mut',
@@ -85,6 +89,9 @@ export function readWarehouseData(wid) {
   var batches = safeGet(p + 'batches', null);
   var cycleCounts = safeGet(p + 'cycleCounts', null);
   var inboundRegister = safeGet(p + 'inboundRegister', null);
+  var auditLogs = safeGet(p + 'auditLogs', null);
+  var lokasiMeta = safeGet(p + 'lokasiMeta', null);
+  var supplierMeta = safeGet(p + 'supplierMeta', null);
   var cutoff = safeGet(p + 'cutoff', null);
   var min = safeGet(p + 'min', null);
   var mode = safeGet(p + 'mode', null);
@@ -104,6 +111,9 @@ export function readWarehouseData(wid) {
     batches: Array.isArray(batches) ? batches : def.batches,
     cycleCounts: Array.isArray(cycleCounts) ? cycleCounts : def.cycleCounts,
     inboundRegister: Array.isArray(inboundRegister) ? migrateLegacySuratJalanList(inboundRegister) : def.inboundRegister,
+    auditLogs: Array.isArray(auditLogs) ? auditLogs : def.auditLogs,
+    lokasiMeta: lokasiMeta && typeof lokasiMeta === 'object' && !Array.isArray(lokasiMeta) ? lokasiMeta : def.lokasiMeta,
+    supplierMeta: supplierMeta && typeof supplierMeta === 'object' && !Array.isArray(supplierMeta) ? supplierMeta : def.supplierMeta,
     cutoff: typeof cutoff === 'string' && cutoff ? cutoff : def.cutoff,
     min: Number.isFinite(Number(min)) && min !== null ? Number(min) : def.min,
     mode: mode === 'all' ? 'all' : 'mut',
@@ -172,7 +182,7 @@ export function isSharedSnapshotEmpty(snap) {
   var firstId = snap.warehousesMeta[0] && snap.warehousesMeta[0].id;
   var wd = (firstId && snap.warehouses && snap.warehouses[firstId]) || null;
   if (!wd) return true;
-  var arrayKeys = ['master', 'lokasi', 'suppliers', 'opening', 'allstock', 'masuk', 'keluar', 'pindah', 'defect', 'batches', 'cycleCounts', 'inboundRegister'];
+  var arrayKeys = ['master', 'lokasi', 'suppliers', 'opening', 'allstock', 'masuk', 'keluar', 'pindah', 'defect', 'batches', 'cycleCounts', 'inboundRegister', 'auditLogs'];
   return arrayKeys.every(function (k) {
     return !Array.isArray(wd[k]) || wd[k].length === 0;
   });
@@ -325,6 +335,30 @@ export function mergeWarehouseData3Way(baseWh, localWh, remoteWh) {
     out[field] = mergeArrayByKey3Way(b[field], l[field], r[field], function (it) {
       return normLoc(it && it.lok) + '|' + normSku(it && it.sku) + '|' + normBarcode(it && it.barcode);
     });
+  });
+
+  out.auditLogs = trimAuditLogs(
+    mergeArrayByKey3Way(b.auditLogs, l.auditLogs, r.auditLogs, function (entry) {
+      return entry && entry.id ? String(entry.id) : '';
+    })
+  );
+
+  ['lokasiMeta', 'supplierMeta'].forEach(function (metaField) {
+    var lm = l[metaField] && typeof l[metaField] === 'object' ? l[metaField] : {};
+    var rm = r[metaField] && typeof r[metaField] === 'object' ? r[metaField] : {};
+    var mergedMeta = Object.assign({}, rm);
+    Object.keys(lm).forEach(function (k) {
+      var lMeta = lm[k];
+      var rMeta = rm[k];
+      if (!rMeta) {
+        mergedMeta[k] = lMeta;
+      } else {
+        var lMs = parseWibDateTimeToMs(lMeta && lMeta.updated_at);
+        var rMs = parseWibDateTimeToMs(rMeta && rMeta.updated_at);
+        mergedMeta[k] = lMs >= rMs ? lMeta : rMeta;
+      }
+    });
+    out[metaField] = mergedMeta;
   });
 
   ['cutoff', 'min', 'mode', 'cover', 'expMonths'].forEach(function (scalarField) {
@@ -704,6 +738,16 @@ export function stopSharedSyncLoop(resetState?: boolean) {
 }
 
 export function writeWarehouseData(wid: string, data: any, skipSync?: boolean) {
+  if (!skipSync) {
+    var prevWh = readWarehouseData(wid);
+    reconcileMutationsAndAuditLogs(wid, prevWh, data, {
+      actor: getCurrentActorName()
+    });
+  } else {
+    if (!Array.isArray(data.auditLogs)) data.auditLogs = [];
+    if (!data.lokasiMeta || typeof data.lokasiMeta !== 'object') data.lokasiMeta = {};
+    if (!data.supplierMeta || typeof data.supplierMeta !== 'object') data.supplierMeta = {};
+  }
   var p = whPrefix(wid);
   FIELDS.forEach(function (f) {
     safeSet(p + f, data[f]);

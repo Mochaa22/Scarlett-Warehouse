@@ -1,4 +1,5 @@
 import { fmtNum, normSku } from '../utils/format.ts';
+import { filterActiveRecords } from './auditTimestamp.ts';
 
 // === MESIN CYCLE COUNT HARIAN & AKURASI ===
 export const INDO_MONTHS_UPPER = ['JANUARI', 'FEBRUARI', 'MARET', 'APRIL', 'MEI', 'JUNI', 'JULI', 'AGUSTUS', 'SEPTEMBER', 'OKTOBER', 'NOVEMBER', 'DESEMBER'];
@@ -12,7 +13,7 @@ export function formatIndoDateUpper(iso) {
 export function getPrevCycleVariance(cycleCounts, targetTgl, currentSessionId, sku, currentCreatedAt) {
   var wantSku = normSku(sku);
   if (!wantSku || !Array.isArray(cycleCounts)) return null;
-  var ordered = cycleCounts.slice().sort(function (a, b) {
+  var ordered = filterActiveRecords(cycleCounts).sort(function (a, b) {
     var c = String(b.tgl || '').localeCompare(String(a.tgl || ''));
     if (c !== 0) return c;
     return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
@@ -22,7 +23,7 @@ export function getPrevCycleVariance(cycleCounts, targetTgl, currentSessionId, s
     if (!s || s.id === currentSessionId) continue;
     if (targetTgl && s.tgl && s.tgl > targetTgl) continue;
     if (targetTgl && s.tgl === targetTgl && currentCreatedAt && s.createdAt && s.createdAt >= currentCreatedAt) continue;
-    var items = s.items || [];
+    var items = filterActiveRecords(s.items);
     for (var j = 0; j < items.length; j++) {
       var it = items[j];
       if (normSku(it.sku) !== wantSku) continue;
@@ -35,7 +36,7 @@ export function getPrevCycleVariance(cycleCounts, targetTgl, currentSessionId, s
 }
 
 export function computeCycleSessionMetrics(session, cycleCounts) {
-  var items = (session && Array.isArray(session.items)) ? session.items : [];
+  var items = (session && Array.isArray(session.items)) ? filterActiveRecords(session.items) : [];
   var countedItems = 0;
   var matchedItems = 0;
   var diffItems = 0;
@@ -107,7 +108,7 @@ export function computeCycleSessionMetrics(session, cycleCounts) {
 }
 
 export function computeCycleAccuracyOverview(cycleCounts) {
-  var sessions = Array.isArray(cycleCounts) ? cycleCounts.slice() : [];
+  var sessions = filterActiveRecords(cycleCounts);
   sessions.sort(function (a, b) {
     return String(a.tgl || '').localeCompare(String(b.tgl || ''));
   });

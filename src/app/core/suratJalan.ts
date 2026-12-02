@@ -1,4 +1,16 @@
 import { esc, fmtNum, normBarcode, normSku, uid } from '../utils/format.ts';
+import {
+  formatWibDateTime,
+  getRecordCreator,
+  getRecordTxTimestamp,
+  getRecordUpdatedTimestamp,
+  getRecordUpdater,
+  isRecordDeleted,
+  recordAuditEvent,
+  stampCreateMetadata,
+  stampSoftDeleteMetadata,
+  stampUpdateMetadata,
+} from './auditTimestamp.ts';
 
 export interface SuratJalanRecord {
   id: string;
@@ -15,6 +27,13 @@ export interface SuratJalanRecord {
   nama: string;
   exp: string;
   qty: number;
+  tx_at?: string;
+  created_at?: string;
+  created_by?: string;
+  updated_at?: string;
+  updated_by?: string;
+  deleted_at?: string;
+  deleted_by?: string;
 }
 
 export interface SuratJalanInputPayload {
@@ -81,10 +100,14 @@ export function getAllSuppliers(whData?: any, extraNames?: Array<unknown>): stri
     whData.suppliers.forEach(push);
   }
   if (whData && Array.isArray(whData.masuk)) {
-    whData.masuk.forEach((r: any) => push(r && r.supplier));
+    whData.masuk.forEach((r: any) => {
+      if (r && !isRecordDeleted(r)) push(r.supplier);
+    });
   }
   if (whData && Array.isArray(whData.inboundRegister)) {
-    whData.inboundRegister.forEach((r: any) => push(r && r.supplier));
+    whData.inboundRegister.forEach((r: any) => {
+      if (r && !isRecordDeleted(r)) push(r.supplier);
+    });
   }
   if (Array.isArray(extraNames)) {
     extraNames.forEach(push);
@@ -115,6 +138,23 @@ export function addSupplierToWarehouse(
     return { ok: false, error: 'Supplier "' + supplier + '" sudah terdaftar.' };
   }
   whData.suppliers.push(supplier);
+  if (!whData.supplierMeta || typeof whData.supplierMeta !== 'object') whData.supplierMeta = {};
+  const meta = stampCreateMetadata({ supplier }, {});
+  whData.supplierMeta[supplier] = {
+    created_at: meta.created_at,
+    created_by: meta.created_by,
+    updated_at: meta.updated_at,
+    updated_by: meta.updated_by,
+  };
+  recordAuditEvent(whData, {
+    module: 'SUPPLIER',
+    action: 'CREATE',
+    entityId: supplier,
+    entityLabel: supplier,
+    summary: 'Menambah supplier: ' + supplier,
+    before: null,
+    after: { supplier, ...whData.supplierMeta[supplier] },
+  });
   return { ok: true, supplier };
 }
 
@@ -136,7 +176,27 @@ export function removeSupplierFromWarehouse(
   if (idx < 0) {
     return { ok: false, error: 'Supplier "' + supplier + '" tidak ditemukan.' };
   }
+  if (!whData.supplierMeta || typeof whData.supplierMeta !== 'object') whData.supplierMeta = {};
+  const prevMeta = whData.supplierMeta[supplier] ? { ...whData.supplierMeta[supplier] } : { supplier };
+  const deletedMeta = stampSoftDeleteMetadata({ ...prevMeta }, {});
+  whData.supplierMeta[supplier] = {
+    created_at: deletedMeta.created_at,
+    created_by: deletedMeta.created_by,
+    updated_at: deletedMeta.updated_at,
+    updated_by: deletedMeta.updated_by,
+    deleted_at: deletedMeta.deleted_at,
+    deleted_by: deletedMeta.deleted_by,
+  };
   whData.suppliers.splice(idx, 1);
+  recordAuditEvent(whData, {
+    module: 'SUPPLIER',
+    action: 'SOFT_DELETE',
+    entityId: supplier,
+    entityLabel: supplier,
+    summary: 'Menghapus supplier: ' + supplier,
+    before: { supplier, ...prevMeta },
+    after: { supplier, ...whData.supplierMeta[supplier] },
+  });
   return { ok: true, supplier };
 }
 
@@ -209,6 +269,13 @@ export function normalizeSuratJalanRecord(raw: any): SuratJalanRecord {
     nama: String(src.nama ?? '').trim(),
     exp: String(src.exp ?? '').trim(),
     qty: Number.isFinite(qtyNum) && qtyNum > 0 ? qtyNum : 0,
+    ...(src.tx_at ? { tx_at: String(src.tx_at) } : {}),
+    ...(src.created_at ? { created_at: String(src.created_at) } : {}),
+    ...(src.created_by ? { created_by: String(src.created_by) } : {}),
+    ...(src.updated_at ? { updated_at: String(src.updated_at) } : {}),
+    ...(src.updated_by ? { updated_by: String(src.updated_by) } : {}),
+    ...(src.deleted_at ? { deleted_at: String(src.deleted_at) } : {}),
+    ...(src.deleted_by ? { deleted_by: String(src.deleted_by) } : {}),
   };
 }
 
@@ -341,7 +408,7 @@ export function buildSuratJalanRecord(
   existingRow?: any
 ): SuratJalanRecord {
   const existing = existingRow && typeof existingRow === 'object' ? existingRow : null;
-  return {
+  const record: SuratJalanRecord = {
     ...(existing || {}),
     id: existing && existing.id ? String(existing.id) : uid(),
     tgl: validated.tgl,
@@ -358,11 +425,17 @@ export function buildSuratJalanRecord(
     exp: String(existing?.exp ?? '').trim(),
     qty: validated.qty,
   };
+  if (existing && existing.id) {
+    stampUpdateMetadata(record, existing);
+  } else {
+    stampCreateMetadata(record, { nowMs: Date.now() });
+  }
+  return record;
 }
 
 export function getRelatedSuratJalanItems(targetRaw: any, allRowsRaw: any[]): SuratJalanRecord[] {
   const target = normalizeSuratJalanRecord(targetRaw);
-  const allRows = migrateLegacySuratJalanList(allRowsRaw);
+  const allRows = migrateLegacySuratJalanList(allRowsRaw).filter((r) => !isRecordDeleted(r));
   if (!target.noDoc && !target.po_delivery_number) {
     return [target];
   }
@@ -429,6 +502,9 @@ export function buildSuratJalanDetailHtml(
     infoField('Nama Driver', target.driver_name || '-') +
     infoField('Supplier', target.supplier || '-') +
     infoField('Total Item / Qty', fmtNum(items.length) + ' item · ' + fmtNum(totalQty) + ' PCS', true) +
+    infoField('Waktu Transaksi (WIB)', getRecordTxTimestamp(target), true) +
+    infoField('Dibuat Oleh', getRecordCreator(target)) +
+    infoField('Terakhir Diubah (WIB)', getRecordUpdatedTimestamp(target) + ' (' + getRecordUpdater(target) + ')', true) +
     '</div>' +
     '<div class="table-wrap" style="margin-top:12px">' +
     '<table><thead><tr>' +

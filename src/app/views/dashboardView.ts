@@ -1,3 +1,9 @@
+import {
+  filterActiveRecords,
+  getRecordCreator,
+  getRecordTxTimestamp,
+  parseWibDateTimeToMs,
+} from '../core/auditTimestamp.ts';
 import { getMasukInboundMatch, isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
 import { buildSampleData, isLocalDevEnvironment } from '../core/seedData.ts';
 import { computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku } from '../core/stockEngine.ts';
@@ -15,7 +21,11 @@ import { getAdminInboundMatches } from './inboundView.ts';
 
 // === HALAMAN 1: DASHBOARD ===
 export function renderDashboard(root, d, an) {
-  var hasData = d.master.length > 0 || d.lokasi.length > 0 || d.opening.length > 0 || d.allstock.length > 0 || d.masuk.length > 0 || d.keluar.length > 0 || d.pindah.length > 0;
+  var activeMaster = filterActiveRecords(d.master);
+  var activeMasuk = filterActiveRecords(d.masuk);
+  var activeKeluar = filterActiveRecords(d.keluar);
+  var activePindah = filterActiveRecords(d.pindah);
+  var hasData = activeMaster.length > 0 || d.lokasi.length > 0 || filterActiveRecords(d.opening).length > 0 || filterActiveRecords(d.allstock).length > 0 || activeMasuk.length > 0 || activeKeluar.length > 0 || activePindah.length > 0;
   var html = pageHeaderHtml(
     'Dashboard — ' + getWhMeta(appState.W.cur).nama,
     'Fokus operasional harian: Barang Masuk, Antrean Inbound Matching, Barang Keluar, dan Perpindahan Barang.',
@@ -128,9 +138,14 @@ export function renderDashboard(root, d, an) {
     '</div>';
 
   // Prioritas Tindakan Hari Ini (2 Kolom: Antrean Inbound & Keluar/Pindah)
-  var pendingInboundList = (d.masuk || []).filter(function (r) { return !isMasukAncanthoDone(r); }).slice().reverse();
-  var pendingKeluarList = (d.keluar || []).filter(function (r) { return !isMasukAncanthoDone(r); }).slice().reverse();
-  var recentPindahList = (d.pindah || []).slice().reverse();
+  var sortNewestWib = function (a: any, b: any) {
+    var diff = parseWibDateTimeToMs(b.tx_at || b.created_at || b.tgl) - parseWibDateTimeToMs(a.tx_at || a.created_at || a.tgl);
+    if (diff !== 0) return diff;
+    return String(b.tgl || '').localeCompare(String(a.tgl || ''));
+  };
+  var pendingInboundList = activeMasuk.filter(function (r) { return !isMasukAncanthoDone(r); }).slice().sort(sortNewestWib);
+  var pendingKeluarList = activeKeluar.filter(function (r) { return !isMasukAncanthoDone(r); }).slice().sort(sortNewestWib);
+  var recentPindahList = activePindah.slice().sort(sortNewestWib);
 
   html += '<div class="grid-2">';
 
@@ -143,7 +158,7 @@ export function renderDashboard(root, d, an) {
       var im = getMasukInboundMatch(r);
       html += '<tr>' +
         '<td><span class="masuk-loc-pill">' + esc(r.lok || '-') + '</span></td>' +
-        '<td><strong>' + esc(r.nama || r.sku) + '</strong><div class="muted" style="font-size:11.5px">' + esc(r.by || '-') + ' · ' + esc(r.tgl || '-') + '</div></td>' +
+        '<td><strong>' + esc(r.nama || r.sku) + '</strong><div class="muted" style="font-size:11.5px">' + esc(getRecordCreator(r)) + ' · ' + esc(getRecordTxTimestamp(r)) + '</div></td>' +
         '<td class="right num">+' + fmtNum(r.qty) + '</td>' +
         '<td class="right num">' + (im.hasInbound ? fmtNum(im.inboundQty) : '<span class="muted">-</span>') + '</td>' +
         '<td><span class="badge ' + im.cls + '">' + esc(im.label) + '</span></td>' +
@@ -157,14 +172,14 @@ export function renderDashboard(root, d, an) {
   if (pendingKeluarList.length === 0 && recentPindahList.length === 0) {
     html += '<p class="muted" style="margin:0">Tidak ada antrean keluar menunggu maupun perpindahan terbaru.</p>';
   } else {
-    html += '<div class="table-wrap"><table><thead><tr><th>Alur</th><th>Lokasi / Rute</th><th>Produk</th><th class="right">Qty</th><th>Petugas</th></tr></thead><tbody>';
+    html += '<div class="table-wrap"><table><thead><tr><th>Alur</th><th>Lokasi / Rute</th><th>Produk</th><th class="right">Qty</th><th>Petugas &amp; Waktu (WIB)</th></tr></thead><tbody>';
     pendingKeluarList.slice(0, 5).forEach(function (r) {
       html += '<tr>' +
         '<td><span class="badge badge-warn">Keluar</span></td>' +
         '<td><span class="masuk-loc-pill">' + esc(r.lok || '-') + '</span></td>' +
         '<td>' + esc(r.nama || r.sku) + '</td>' +
         '<td class="right num">-' + fmtNum(r.qty) + '</td>' +
-        '<td>' + esc(r.by || '-') + '</td>' +
+        '<td><div>' + esc(getRecordCreator(r)) + '</div><div class="muted" style="font-size:11px">' + esc(getRecordTxTimestamp(r)) + '</div></td>' +
         '</tr>';
     });
     recentPindahList.slice(0, 5).forEach(function (r) {
@@ -173,7 +188,7 @@ export function renderDashboard(root, d, an) {
         '<td>' + esc(r.dari) + ' → ' + esc(r.ke) + '</td>' +
         '<td>' + esc(r.nama || r.sku) + '</td>' +
         '<td class="right num">' + fmtNum(r.qty) + '</td>' +
-        '<td>' + esc(r.by || '-') + '</td>' +
+        '<td><div>' + esc(getRecordCreator(r)) + '</div><div class="muted" style="font-size:11px">' + esc(getRecordTxTimestamp(r)) + '</div></td>' +
         '</tr>';
     });
     html += '</tbody></table></div>';
@@ -183,9 +198,9 @@ export function renderDashboard(root, d, an) {
   // Laporan & Filter Dinamis (Inbound, Outbound, Surat Jalan) -> Terhubung ke Export Excel
   var rf = appState.reportFilter || (appState.reportFilter = { category: 'all', period: 'all', from: '', to: '', status: 'all', q: '' });
   var whName = getWhMeta(appState.W.cur).nama;
-  var registerAll = safeGet(whPrefix(appState.W.cur) + 'inboundRegister', []);
-  var allMasukRev = (d.masuk || []).slice().reverse();
-  var allKeluarRev = (d.keluar || []).slice().reverse();
+  var registerAll = filterActiveRecords(safeGet(whPrefix(appState.W.cur) + 'inboundRegister', []));
+  var allMasukRev = activeMasuk.slice().reverse();
+  var allKeluarRev = activeKeluar.slice().reverse();
   var adminMatchFn = getAdminInboundMatches(allMasukRev, registerAll);
 
   function computeReportFiltered() {
@@ -255,6 +270,8 @@ export function renderDashboard(root, d, an) {
         var done = isMasukAncanthoDone(r);
         previewRows.push({
           tgl: r.tgl || '-',
+          txAt: getRecordTxTimestamp(r),
+          sortMs: parseWibDateTimeToMs(r.tx_at || r.created_at || r.tgl),
           kat: 'Inbound',
           katCls: 'badge-ok',
           code: r.barcode || r.sku || '-',
@@ -265,7 +282,7 @@ export function renderDashboard(root, d, an) {
           rawQty: Number(r.qty || 0),
           status: done ? 'Done' : 'Menunggu Admin',
           stCls: done ? 'badge-ok' : 'badge-warn',
-          pic: r.by || '-',
+          pic: getRecordCreator(r),
           ket: r.ket || r.ancanthoKet || ''
         });
       });
@@ -275,6 +292,8 @@ export function renderDashboard(root, d, an) {
         var done = isMasukAncanthoDone(r);
         previewRows.push({
           tgl: r.tgl || '-',
+          txAt: getRecordTxTimestamp(r),
+          sortMs: parseWibDateTimeToMs(r.tx_at || r.created_at || r.tgl),
           kat: 'Outbound',
           katCls: 'badge-warn',
           code: r.barcode || r.sku || '-',
@@ -285,7 +304,7 @@ export function renderDashboard(root, d, an) {
           rawQty: Number(r.qty || 0),
           status: done ? 'Done Transfer' : 'Menunggu Admin',
           stCls: done ? 'badge-ok' : 'badge-warn',
-          pic: r.by || '-',
+          pic: getRecordCreator(r),
           ket: r.ket || r.ancanthoKet || ''
         });
       });
@@ -305,6 +324,8 @@ export function renderDashboard(root, d, an) {
         ].filter(Boolean).join(' · ');
         previewRows.push({
           tgl: r.tgl || '-',
+          txAt: getRecordTxTimestamp(r),
+          sortMs: parseWibDateTimeToMs(r.tx_at || r.created_at || r.tgl),
           kat: 'Surat Jalan',
           katCls: 'badge-info',
           code: r.barcode || r.sku || '-',
@@ -315,13 +336,14 @@ export function renderDashboard(root, d, an) {
           rawQty: Number(r.qty || 0),
           status: im.label + (done ? ' · Done' : ''),
           stCls: done ? 'badge-ok' : im.cls,
-          pic: r.by || '-',
+          pic: getRecordCreator(r),
           ket: transportInfo || r.ancanthoKet || ''
         });
       });
     }
 
     previewRows.sort(function (a, b) {
+      if (b.sortMs !== a.sortMs) return b.sortMs - a.sortMs;
       return String(b.tgl || '').localeCompare(String(a.tgl || ''));
     });
 
@@ -350,7 +372,7 @@ export function renderDashboard(root, d, an) {
     }
     return rows.slice(0, 120).map(function (row) {
       return '<tr>' +
-        '<td class="num">' + esc(row.tgl) + '</td>' +
+        '<td class="ts-cell">' + esc(row.txAt || row.tgl) + '</td>' +
         '<td><span class="badge ' + row.katCls + '">' + esc(row.kat) + '</span></td>' +
         '<td><div class="mono" style="font-size:12px">' + esc(row.code) + '</div>' + (row.sku && row.sku !== row.code ? '<div class="muted mono" style="font-size:11px">' + esc(row.sku) + '</div>' : '') + '</td>' +
         '<td><strong>' + esc(row.nama) + '</strong>' + (row.ket ? '<div class="muted" style="font-size:11.5px">' + esc(row.ket) + '</div>' : '') + '</td>' +
@@ -404,7 +426,7 @@ export function renderDashboard(root, d, an) {
     '<button type="button" class="btn btn-sm" id="rep-reset-btn">Reset Filter</button>' +
     '</div>' +
     '<div id="rep-summary" class="muted" style="font-size:12.5px;margin:0 0 10px">' + buildReportSummaryHtml(repData) + '</div>' +
-    '<div class="table-wrap"><table><thead><tr><th>Tanggal</th><th>Kategori</th><th>Barcode / SKU</th><th>Nama Barang</th><th>Lokasi / Doc</th><th class="right">Jumlah</th><th>Status &amp; PIC</th></tr></thead><tbody id="rep-table-body">' +
+    '<div class="table-wrap"><table><thead><tr><th>Waktu (WIB)</th><th>Kategori</th><th>Barcode / SKU</th><th>Nama Barang</th><th>Lokasi / Doc</th><th class="right">Jumlah</th><th>Status &amp; Dibuat Oleh</th></tr></thead><tbody id="rep-table-body">' +
     buildReportTableBodyHtml(repData) +
     '</tbody></table></div>' +
     '</section>';
@@ -523,7 +545,7 @@ export function renderDashboard(root, d, an) {
   function runDashLookup(rawVal) {
     var q = normBarcode(rawVal);
     if (!q) { dashScanRes.innerHTML = ''; return; }
-    var m = findMasterByBarcode(d.master, q) || findMasterBySku(d.master, q);
+    var m = findMasterByBarcode(activeMaster, q) || findMasterBySku(activeMaster, q);
     var skuTarget = m ? normSku(m.sku) : normSku(q);
     var hits = an.rows.filter(function (r) {
       return (normBarcode(r.barcode) === q || normSku(r.sku) === skuTarget) && r.qty !== 0;

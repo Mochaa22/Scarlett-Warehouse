@@ -78,8 +78,8 @@ export function defaultTabForRole(role) {
 export function getAllowedTabsForRole(role) {
   var r = normalizeAppRole(role);
   if (r === 'stockkeeper') return ['masuk', 'keluar', 'pindah', 'transfer', 'stok'];
-  if (r === 'admin') return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'transfer', 'stok'];
-  return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'stok', 'pengaturan', 'defect', 'expire', 'cyclecount', 'transfer', 'opname', 'semua', 'analitik', 'cek', 'gudang', 'master'];
+  if (r === 'admin') return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'transfer', 'stok', 'audit'];
+  return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'stok', 'pengaturan', 'defect', 'expire', 'cyclecount', 'transfer', 'opname', 'semua', 'analitik', 'cek', 'audit', 'gudang', 'master'];
 }
 
 export function enforceRoleRouteGuard() {
@@ -123,7 +123,8 @@ export function getNavGroupsForRole(role) {
           { id: 'keluar', label: 'Barang Keluar' },
           { id: 'pindah', label: 'Perpindahan Barang' },
           { id: 'transfer', label: 'Pindah Gudang' },
-          { id: 'stok', label: 'Stok Aktif' }
+          { id: 'stok', label: 'Stok Aktif' },
+          { id: 'audit', label: 'Riwayat Aktivitas' }
         ]
       }
     ];
@@ -145,6 +146,7 @@ export function getNavGroupsForRole(role) {
       title: 'Administrasi Sistem',
       collapsible: false,
       items: [
+        { id: 'audit', label: 'Riwayat Aktivitas' },
         { id: 'pengaturan', label: 'Pengaturan & Master' }
       ]
     }
