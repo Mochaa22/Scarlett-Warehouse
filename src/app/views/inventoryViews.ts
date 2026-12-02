@@ -1,6 +1,6 @@
 import { filterActiveRecords } from '../core/auditTimestamp.ts';
 import { computeStockForMode, computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku } from '../core/stockEngine.ts';
-import { readWarehouseData, saveRegistry } from '../core/warehouseRegistry.ts';
+import { readWarehouseData } from '../core/warehouseRegistry.ts';
 import { openCameraScanner } from '../services/scannerService.ts';
 import { exportAllDatabaseExcel } from '../services/xlsxService.ts';
 import { appState, renderApp } from '../state/store.ts';
@@ -769,41 +769,9 @@ export function renderSemuaGudang(root) {
     return [r.sku, r.nama].join(' ').toUpperCase().indexOf(q) >= 0;
   }).sort(function (a, b) { return b.total - a.total; });
 
-  // Saran redistribusi: SKU menipis (<= min) di satu gudang tapi melimpah (> min * 2) di gudang lain
-  var suggestions = [];
-  if (whAnalyses.length > 1) {
-    Object.keys(skuMatrix).forEach(function (sku) {
-      var row = skuMatrix[sku];
-      var needy = [];
-      var surplus = [];
-      whAnalyses.forEach(function (wa) {
-        var qty = Number(row.perWh[wa.meta.id] || 0);
-        var minT = Number(wa.data.min || 10);
-        if (qty <= minT) needy.push({ wa: wa, qty: qty, need: Math.max(minT * 2 - qty, minT) });
-        else if (qty > minT * 2) surplus.push({ wa: wa, qty: qty, excess: qty - minT * 2 });
-      });
-      if (needy.length && surplus.length) {
-        needy.sort(function (a, b) { return a.qty - b.qty; });
-        surplus.sort(function (a, b) { return b.excess - a.excess; });
-        var qtySuggest = Math.min(needy[0].need, surplus[0].excess);
-        if (qtySuggest > 0) {
-          suggestions.push({
-            sku: sku,
-            nama: row.nama,
-            dari: surplus[0].wa,
-            dariQty: surplus[0].qty,
-            ke: needy[0].wa,
-            keQty: needy[0].qty,
-            saranQty: Math.round(qtySuggest)
-          });
-        }
-      }
-    });
-  }
-
   var html = pageHeaderHtml(
     'Semua Gudang',
-    'Perbandingan stok lintas gudang beserta rekomendasi redistribusi stok otomatis.'
+    'Perbandingan total stok lintas seluruh cabang gudang terdaftar.'
   );
 
   html += '<div class="kpi-grid">';
@@ -816,28 +784,6 @@ export function renderSemuaGudang(root) {
       '<div class="kpi-sub">' + fmtNum(st.skuAktif) + ' SKU · Menipis: ' + fmtNum(st.lowCount) + ' · Minus: ' + fmtNum(st.minusCount) + '</div>' +
       '</div>';
   });
-  html += '</div>';
-
-  // Saran Redistribusi
-  html += '<div class="card"><div class="card-header"><h2 class="card-title">Saran Redistribusi Antar-Gudang</h2><span class="badge badge-info">' + suggestions.length + ' saran</span></div>';
-  if (whAnalyses.length < 2) {
-    html += '<p class="muted" style="margin:0">Tambahkan minimal 2 gudang untuk melihat saran redistribusi stok antar-gudang.</p>';
-  } else if (suggestions.length === 0) {
-    html += '<p class="muted" style="margin:0">Tidak ada ketimpangan stok signifikan antar-gudang saat ini.</p>';
-  } else {
-    html += '<div class="table-wrap"><table><thead><tr><th>SKU</th><th>Nama Produk</th><th>Dari Gudang (Stok)</th><th>Ke Gudang (Stok)</th><th class="right">Saran Kirim</th><th class="right">Aksi</th></tr></thead><tbody>';
-    suggestions.forEach(function (sg, idx) {
-      html += '<tr>' +
-        '<td class="mono">' + esc(sg.sku) + '</td>' +
-        '<td>' + esc(sg.nama || '-') + '</td>' +
-        '<td>' + esc(sg.dari.meta.nama) + ' <span class="badge badge-ok num">' + fmtNum(sg.dariQty) + '</span></td>' +
-        '<td>' + esc(sg.ke.meta.nama) + ' <span class="badge badge-warn num">' + fmtNum(sg.keQty) + '</span></td>' +
-        '<td class="right num"><strong>' + fmtNum(sg.saranQty) + ' PCS</strong></td>' +
-        '<td class="right"><button type="button" class="btn btn-sm" data-redist-idx="' + idx + '">Buat Transfer</button></td>' +
-        '</tr>';
-    });
-    html += '</tbody></table></div>';
-  }
   html += '</div>';
 
   // Matriks SKU x Gudang
@@ -882,25 +828,6 @@ export function renderSemuaGudang(root) {
       return [r.sku, r.nama].concat(whAnalyses.map(function (w) { return Number(r.perWh[w.meta.id] || 0); })).concat([r.total]);
     });
     openCopyTSV('Salin Stok Semua Gudang', hdr, rowsTsv);
-  });
-
-  root.querySelectorAll('[data-redist-idx]').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      var sg = suggestions[Number(btn.getAttribute('data-redist-idx'))];
-      if (!sg) return;
-      // Pindah sementara ke gudang asal agar user langsung di form Transfer
-      appState.W.cur = sg.dari.meta.id;
-      saveRegistry();
-      var srcItem = sg.dari.an.rows.find(function (r) { return r.sku === sg.sku && r.qty > 0; });
-      window.__transferPrefill = {
-        dstWhId: sg.ke.meta.id,
-        srcLok: srcItem ? srcItem.lok : '',
-        sku: sg.sku,
-        qty: sg.saranQty
-      };
-      appState.currentTab = 'transfer';
-      renderApp();
-    });
   });
 }
 

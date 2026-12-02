@@ -127,6 +127,5 @@ declare global {
     __lastImportSummary?: any;
     __defectPrefill?: any;
     __keluarPrefill?: any;
-    __transferPrefill?: any;
   }
 }

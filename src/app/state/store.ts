@@ -54,7 +54,6 @@ export const SECONDARY_TABS = new Set([
   'defect',
   'expire',
   'cyclecount',
-  'transfer',
   'opname',
   'semua',
   'analitik',
@@ -76,8 +75,6 @@ export const ICONS: Record<string, string> = {
   defect:
     '<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
   expire: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
-  transfer:
-    '<path d="m17 3 4 4-4 4"/><path d="M3 7h18"/><path d="m7 21-4-4 4-4"/><path d="M21 17H3"/>',
   pindah:
     '<path d="M5 9l-3 3 3 3"/><path d="M9 5l3-3 3 3"/><path d="M15 19l-3 3-3-3"/><path d="M19 9l3 3-3 3"/><path d="M2 12h20"/><path d="M12 2v20"/>',
   opname: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 7h6"/><path d="m9 13 2 2 4-4"/>',
@@ -202,7 +199,8 @@ function readInitialAuth() {
 
 const initMeta = loadInitialSyncMeta();
 const initAuth = readInitialAuth();
-const savedTabOnBoot = sessionGetRaw(ACTIVE_TAB_KEY);
+const rawSavedTabOnBoot = sessionGetRaw(ACTIVE_TAB_KEY);
+const savedTabOnBoot = rawSavedTabOnBoot === 'transfer' ? 'masuk' : rawSavedTabOnBoot;
 
 export interface AppStateContainer {
   initialHtmlSnapshot: string;

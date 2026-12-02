@@ -1971,7 +1971,6 @@ export function renderPengaturan(root, d) {
       { id: 'cyclecount', title: 'Cycle Count & Audit', desc: 'Rekap selisih stok per lokasi, nilai persentase akurasi, dan unduh CSV server.' },
       { id: 'defect', title: 'Barang Defect / Retur', desc: 'Catat barang rusak, penyok, atau karantina agar terpisah dari stok layak jual.' },
       { id: 'expire', title: 'Monitor Expire & FEFO', desc: 'Pantau batch mendekati kedaluwarsa dan terapkan prioritas pengeluaran FEFO.' },
-      { id: 'transfer', title: 'Transfer Antar Gudang', desc: 'Catat dan sinkronkan perpindahan stok antar cabang gudang terdaftar.' },
       { id: 'opname', title: 'Stock Opname Manual', desc: 'Input hasil hitung fisik menyeluruh untuk penyesuaian saldo gudang.' },
       { id: 'analitik', title: 'Analitik & Reorder', desc: 'Proyeksi cover stok harian, tren keluar, dan daftar barang perlu restock.' },
       { id: 'cek', title: 'Cek Konsistensi Data', desc: 'Audit otomatis duplikasi SKU/barcode, minus stok, dan anomali transaksi.' }

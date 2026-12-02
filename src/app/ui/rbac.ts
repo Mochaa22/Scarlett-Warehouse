@@ -77,14 +77,57 @@ export function defaultTabForRole(role) {
 
 export function getAllowedTabsForRole(role) {
   var r = normalizeAppRole(role);
-  if (r === 'stockkeeper') return ['masuk', 'keluar', 'pindah', 'transfer', 'stok'];
-  if (r === 'admin') return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'transfer', 'stok', 'audit'];
-  return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'stok', 'pengaturan', 'defect', 'expire', 'cyclecount', 'transfer', 'opname', 'semua', 'analitik', 'cek', 'audit', 'gudang', 'master'];
+  if (r === 'stockkeeper') return ['masuk', 'keluar', 'pindah', 'stok'];
+  if (r === 'admin') return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'stok', 'audit'];
+  return ['dashboard', 'masuk', 'inbound', 'keluar', 'pindah', 'stok', 'pengaturan', 'defect', 'expire', 'cyclecount', 'opname', 'semua', 'analitik', 'cek', 'audit', 'gudang', 'master'];
+}
+
+function isDisallowedTransferUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    var path = String(window.location.pathname || '').toLowerCase();
+    var hash = String(window.location.hash || '').toLowerCase();
+    var params = new URLSearchParams(window.location.search || '');
+    var qTab = String(params.get('tab') || params.get('menu') || params.get('page') || '').toLowerCase();
+    if (
+      path === '/transfer' ||
+      path === '/transfer-gudang' ||
+      path === '/pindah-gudang' ||
+      hash === '#transfer' ||
+      hash === '#/transfer' ||
+      hash === '#pindah-gudang' ||
+      hash === '#transfer-gudang' ||
+      qTab === 'transfer' ||
+      qTab === 'transfer-gudang' ||
+      qTab === 'pindah-gudang'
+    ) {
+      return true;
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return false;
 }
 
 export function enforceRoleRouteGuard() {
   var role = getEffectiveRole();
   var allowed = getAllowedTabsForRole(role);
+  if (isDisallowedTransferUrl()) {
+    appState.currentTab = defaultTabForRole(role);
+    try {
+      var cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.delete('tab');
+      cleanUrl.searchParams.delete('menu');
+      cleanUrl.searchParams.delete('page');
+      cleanUrl.hash = '';
+      if (/^\/(transfer|transfer-gudang|pindah-gudang)\/?$/i.test(cleanUrl.pathname)) {
+        cleanUrl.pathname = '/';
+      }
+      window.history.replaceState(null, '', cleanUrl.pathname + cleanUrl.search);
+    } catch {
+      // ignore history errors
+    }
+  }
   if (allowed.indexOf(appState.currentTab) < 0) {
     appState.currentTab = defaultTabForRole(role);
   }
@@ -105,7 +148,6 @@ export function getNavGroupsForRole(role) {
           { id: 'masuk', label: 'Barang Masuk' },
           { id: 'keluar', label: 'Barang Keluar' },
           { id: 'pindah', label: 'Perpindahan Barang' },
-          { id: 'transfer', label: 'Pindah Gudang' },
           { id: 'stok', label: 'Stok Aktif' }
         ]
       }
@@ -122,7 +164,6 @@ export function getNavGroupsForRole(role) {
           { id: 'inbound', label: 'Surat Jalan' },
           { id: 'keluar', label: 'Barang Keluar' },
           { id: 'pindah', label: 'Perpindahan Barang' },
-          { id: 'transfer', label: 'Pindah Gudang' },
           { id: 'stok', label: 'Stok Aktif' },
           { id: 'audit', label: 'Riwayat Aktivitas' }
         ]
@@ -214,12 +255,12 @@ export async function openRoleModal(preselectTarget?: string) {
       {
         id: 'stockkeeper',
         title: 'Stockkeeper',
-        desc: 'Role default setelah masuk: Barang Masuk, Barang Keluar, Perpindahan Barang, Pindah Gudang, dan Stok Aktif.'
+        desc: 'Role default setelah masuk: Barang Masuk, Barang Keluar, Perpindahan Barang, dan Stok Aktif.'
       },
       {
         id: 'admin',
         title: 'Admin',
-        desc: 'Operasional harian: Dashboard, Surat Jalan, Barang Masuk, Barang Keluar, Perpindahan, Pindah Gudang, dan Stok Aktif.'
+        desc: 'Operasional harian: Dashboard, Surat Jalan, Barang Masuk, Barang Keluar, Perpindahan, dan Stok Aktif.'
       },
       {
         id: 'super_admin',

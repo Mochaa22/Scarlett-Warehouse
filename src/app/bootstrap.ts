@@ -46,7 +46,7 @@ import { renderAnalitik, renderCekData, renderSemuaGudang, renderStok } from './
 import { renderKeluar } from './views/keluarView.ts';
 import { renderMasuk } from './views/masukView.ts';
 import { renderOpname } from './views/opnameView.ts';
-import { renderPindah, renderTransfer } from './views/transferPindahView.ts';
+import { renderPindah } from './views/transferPindahView.ts';
 
 type ViewRenderer = (root: HTMLElement, d: any, an: any) => void;
 
@@ -57,7 +57,6 @@ const VIEW_RENDERERS: Record<string, ViewRenderer> = {
   keluar: (root, d, an) => renderKeluar(root, d, an),
   defect: (root, d, an) => renderDefect(root, d, an),
   expire: (root, d, an) => renderExpire(root, d, an),
-  transfer: (root, d, an) => renderTransfer(root, d, an),
   pindah: (root, d, an) => renderPindah(root, d, an),
   opname: (root, d, an) => renderOpname(root, d, an),
   cyclecount: (root, d, an) => renderCycleCount(root, d, an),
@@ -230,6 +229,15 @@ function bindGlobalControls(): void {
         searchInp.select();
       }
     }
+  });
+
+  window.addEventListener('hashchange', () => {
+    enforceRoleRouteGuard();
+    renderApp();
+  });
+  window.addEventListener('popstate', () => {
+    enforceRoleRouteGuard();
+    renderApp();
   });
 }
 
