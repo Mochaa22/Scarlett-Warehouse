@@ -1436,6 +1436,11 @@ tbody td:has(> .masuk-loc-pill) {
   gap: 5px;
 }
 
+.sj-qty-stack .masuk-admin-inp {
+  width: 100%;
+  min-width: 96px;
+}
+
 @media (max-width: 760px) {
   .sj-row-grid {
     grid-template-columns: 1fr;

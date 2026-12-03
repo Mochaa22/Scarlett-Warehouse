@@ -1,4 +1,4 @@
-import { filterActiveRecords, formatLegacyOrWibTimestamp, formatWibDateTime, getRecordCreator, getRecordTxTimestamp, getRecordUpdatedTimestamp, isRecordDeleted, recordAuditEvent, stampCreateMetadata, stampSoftDeleteMetadata, stampUpdateMetadata } from '../core/auditTimestamp.ts';
+import { filterActiveRecords, formatElapsedHMS, formatLegacyOrWibTimestamp, formatWibDateTime, getRecordCreator, getRecordTxTimestamp, getRecordUpdatedTimestamp, isRecordDeleted, recordAuditEvent, stampCreateMetadata, stampSoftDeleteMetadata, stampUpdateMetadata } from '../core/auditTimestamp.ts';
 import { isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
 import { buildFefoLocationSuggestions, computeStockForMode, computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku, validateKeluarItem } from '../core/stockEngine.ts';
 import { curData, getWhMeta, saveRegistry, writeWarehouseData } from '../core/warehouseRegistry.ts';
@@ -837,9 +837,15 @@ export function renderKeluar(root, d, an) {
           expBadge = ' <span class="badge ' + ei.badgeCls + '">' + esc(ei.label) + '</span>';
         }
         var rowAdminVal = r.ancanthoBy || '';
+        var txStartOut = getRecordTxTimestamp(r);
+        var doneEndOut = isDone && r.ancanthoAt ? formatLegacyOrWibTimestamp(r.ancanthoAt, r.tgl || '') : '';
+        var durOut = formatElapsedHMS(txStartOut, doneEndOut || undefined);
+        var durOutTag = isDone
+          ? '<div class="muted mono" style="font-size:11px">Durasi: ' + esc(durOut) + '</div>'
+          : '<div class="muted mono" style="font-size:11px" data-live-duration-start="' + esc(txStartOut) + '" data-live-duration-prefix="Durasi: ">Durasi: ' + esc(durOut) + '</div>';
         html += '<tr>' +
           '<td style="text-align:center"><input type="checkbox" class="masuk-chk" data-kadmin-chk="' + esc(r.id) + '"' + (isDone ? ' checked' : '') + ' aria-label="Tandai done keluar di Ancantho" /></td>' +
-          '<td><div><strong>' + esc(getRecordCreator(r)) + '</strong></div><div class="muted mono ts-cell">' + esc(getRecordTxTimestamp(r)) + '</div><div class="muted mono" style="font-size:11px">Ubah: ' + esc(getRecordUpdatedTimestamp(r)) + '</div></td>' +
+          '<td><div><strong>' + esc(getRecordCreator(r)) + '</strong></div><div class="muted mono ts-cell">' + esc(txStartOut) + '</div><div class="muted mono" style="font-size:11px">Ubah: ' + esc(getRecordUpdatedTimestamp(r)) + '</div>' + durOutTag + '</td>' +
           '<td><div class="mono" style="font-size:12px">' + esc(r.barcode || r.sku || '-') + '</div><div style="font-size:12.5px">' + esc(r.nama || '-') + '</div>' + (r.exp ? '<div class="num" style="font-size:11.5px;margin-top:2px">Exp: ' + esc(r.exp) + expBadge + '</div>' : '') + '<div style="margin-top:3px"><span class="badge badge-' + st.cls + '">' + esc(st.text) + '</span></div></td>' +
           '<td><span class="masuk-loc-pill">' + esc(r.lok || '-') + '</span></td>' +
           '<td class="right num"><strong>-' + fmtNum(r.qty) + '</strong></td>' +

@@ -1,8 +1,17 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import express, { type NextFunction, type Request, type RequestHandler, type Response } from 'express';
 import { z } from 'zod';
+import {
+  applyWarehouseDelta,
+  computeSnapshotDelta,
+  mergeSnapshotDeltas,
+  trimAuditLogsInWarehouses,
+  type DeltaLogEntry,
+  type WarehouseSnapshotDelta,
+} from './_delta.js';
 import { getPostgresFallbackSeed, hasPostgresConfig, pgCasWarehouseState, pgGetJson, pgSetJson, pgSetNxJson } from './_postgres.js';
 
 type AppRole = 'admin' | 'super_admin';
@@ -73,10 +82,12 @@ const MAX_RATE_ENTRIES = 5000;
 
 let cachedSessionSecret: Buffer | null = null;
 const ephemSessionSecret = crypto.randomBytes(32);
+const MAX_DELTA_LOG_ENTRIES = 60;
 let memoryPinStore: StoredPinRecord | null = null;
 let memoryAuthStore: StoredAuthRecord | null = null;
 let memoryOperatorUsers: StoredOperatorUser[] | null = null;
 let memoryWarehouseState: SharedWarehouseState | null = null;
+let memoryWarehouseDeltas: DeltaLogEntry[] | null = null;
 const failedAttempts = new Map<string, { count: number; resetAt: number }>();
 
 const DEFAULT_WAREHOUSE_STATE: SharedWarehouseState = {
@@ -739,6 +750,90 @@ async function writeSharedWarehouseStateCas(
   return { conflict: false };
 }
 
+function sanitizeDeltaLogEntries(raw: unknown): DeltaLogEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DeltaLogEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<DeltaLogEntry>;
+    if (typeof rec.revision !== 'number' || !Number.isFinite(rec.revision) || rec.revision <= 0) continue;
+    if (!rec.delta || typeof rec.delta !== 'object') continue;
+    out.push({
+      revision: Math.floor(rec.revision),
+      updatedAt: typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0,
+      updatedBy: typeof rec.updatedBy === 'string' ? rec.updatedBy : '',
+      delta: rec.delta,
+    });
+  }
+  out.sort((a, b) => a.revision - b.revision);
+  return out.slice(-MAX_DELTA_LOG_ENTRIES);
+}
+
+async function readWarehouseDeltas(): Promise<DeltaLogEntry[]> {
+  if (hasPostgresConfig()) {
+    const pgRes = await pgGetJson<unknown>('sgp:warehouse:deltas');
+    if (pgRes.hit) {
+      const cleaned = sanitizeDeltaLogEntries(pgRes.value);
+      memoryWarehouseDeltas = cleaned;
+      return cleaned;
+    }
+  }
+  if (getKvConfig()) {
+    const kvRes = await kvGetJson<unknown>('sgp:warehouse:deltas');
+    if (kvRes.hit) {
+      const cleaned = sanitizeDeltaLogEntries(kvRes.value);
+      memoryWarehouseDeltas = cleaned;
+      return cleaned;
+    }
+  }
+  if (memoryWarehouseDeltas) return memoryWarehouseDeltas;
+  const fromDisk = readJsonFromPaths<unknown>('warehouse-deltas.json', 'sgp-warehouse-deltas.json');
+  const cleaned = sanitizeDeltaLogEntries(fromDisk);
+  memoryWarehouseDeltas = cleaned;
+  return cleaned;
+}
+
+async function appendWarehouseDelta(entry: DeltaLogEntry): Promise<void> {
+  try {
+    const prev = await readWarehouseDeltas();
+    const minRev = Math.max(1, entry.revision - MAX_DELTA_LOG_ENTRIES + 1);
+    const filtered = prev.filter((e) => e.revision >= minRev && e.revision < entry.revision);
+    filtered.push(entry);
+    const next = filtered.slice(-MAX_DELTA_LOG_ENTRIES);
+    memoryWarehouseDeltas = next;
+    writeJsonToPaths('warehouse-deltas.json', 'sgp-warehouse-deltas.json', next);
+    if (hasPostgresConfig()) {
+      await pgSetJson('sgp:warehouse:deltas', next);
+    } else if (getKvConfig()) {
+      await kvSetJson('sgp:warehouse:deltas', next);
+    }
+  } catch {
+    // Delta log is an optimization cache; never fail primary warehouse save if delta persistence fails
+  }
+}
+
+function collectContiguousDeltas(
+  entries: DeltaLogEntry[],
+  sinceRevision: number,
+  targetRevision: number
+): WarehouseSnapshotDelta[] | null {
+  if (sinceRevision <= 0 || sinceRevision >= targetRevision) return null;
+  if (targetRevision - sinceRevision > MAX_DELTA_LOG_ENTRIES) return null;
+  const byRev = new Map<number, WarehouseSnapshotDelta>();
+  for (const e of entries) {
+    if (e.revision > sinceRevision && e.revision <= targetRevision) {
+      byRev.set(e.revision, e.delta);
+    }
+  }
+  const out: WarehouseSnapshotDelta[] = [];
+  for (let r = sinceRevision + 1; r <= targetRevision; r++) {
+    const d = byRev.get(r);
+    if (!d) return null;
+    out.push(d);
+  }
+  return out;
+}
+
 function hashSecret(secret: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(secret, salt, 64).toString('hex');
@@ -1127,10 +1222,49 @@ const warehouseMetaSchema = z.object({
 });
 
 const saveWarehouseStateSchema = z.object({
+  mode: z.literal('full').optional(),
   baseRevision: z.number().int().min(0),
   warehousesMeta: z.array(warehouseMetaSchema).min(1).max(50),
   warehouses: z.record(z.string().trim().min(1).max(64), z.record(z.string(), z.unknown())),
   forceOverwrite: z.boolean().optional(),
+});
+
+const collectionPatchSchema = z.object({
+  upserts: z.array(z.unknown()).optional(),
+  removes: z.array(z.string().max(512)).optional(),
+});
+
+const warehousePatchSchema = z.object({
+  collections: z.record(z.string().trim().min(1).max(64), collectionPatchSchema).optional(),
+  metaMaps: z.record(z.string().trim().min(1).max(64), z.record(z.string(), z.unknown())).optional(),
+  scalars: z.record(z.string().trim().min(1).max(64), z.unknown()).optional(),
+});
+
+const warehouseDeltaSchema = z.object({
+  warehousesMeta: z.array(warehouseMetaSchema).min(1).max(50).optional(),
+  removedWarehouses: z.array(z.string().trim().min(1).max(64)).optional(),
+  warehouses: z.record(z.string().trim().min(1).max(64), warehousePatchSchema).optional(),
+});
+
+const saveWarehouseStateDeltaSchema = z.object({
+  mode: z.literal('delta'),
+  baseRevision: z.number().int().min(0),
+  delta: warehouseDeltaSchema,
+  forceOverwrite: z.boolean().optional(),
+});
+
+const saveWarehouseStateBodySchema = z.union([saveWarehouseStateDeltaSchema, saveWarehouseStateSchema]);
+
+const auditLogsQuerySchema = z.object({
+  warehouseId: z.string().trim().max(64).optional(),
+  offset: z.coerce.number().int().min(0).max(5000).optional().default(0),
+  limit: z.coerce.number().int().min(1).max(300).optional().default(100),
+  module: z.string().trim().max(64).optional(),
+  action: z.string().trim().max(64).optional(),
+  actor: z.string().trim().max(120).optional(),
+  from: z.string().trim().max(20).optional(),
+  to: z.string().trim().max(20).optional(),
+  q: z.string().trim().max(120).optional(),
 });
 
 const csvLineSchema = z.object({
@@ -1252,12 +1386,22 @@ export function stampServerWarehouseState(
   currentWarehouses: Record<string, Record<string, unknown>>,
   incomingWarehouses: Record<string, Record<string, unknown>>,
   actorEmail: string,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  onlyWarehouseIds?: Set<string> | string[]
 ): Record<string, Record<string, unknown>> {
   const wibNow = formatServerWibDateTime(nowMs);
   const out: Record<string, Record<string, unknown>> = {};
+  const onlySet = onlyWarehouseIds
+    ? onlyWarehouseIds instanceof Set
+      ? onlyWarehouseIds
+      : new Set(onlyWarehouseIds)
+    : null;
 
   for (const [wid, rawNextWh] of Object.entries(incomingWarehouses || {})) {
+    if (onlySet && !onlySet.has(wid)) {
+      out[wid] = isPlainObject(rawNextWh) ? rawNextWh : {};
+      continue;
+    }
     const prevWh = isPlainObject(currentWarehouses?.[wid]) ? currentWarehouses[wid] : {};
     const nextWh: Record<string, unknown> = isPlainObject(rawNextWh) ? { ...rawNextWh } : {};
     const hasPrevWarehouseData = Object.keys(prevWh).length > 0;
@@ -1497,9 +1641,46 @@ export function createApp() {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '4mb' }));
 
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-Server-Time', String(Date.now()));
+
+    const acceptEnc = String(req.headers['accept-encoding'] || '').toLowerCase();
+    if (/\bgzip\b/.test(acceptEnc)) {
+      const origSend = res.send.bind(res);
+      res.send = ((body?: unknown) => {
+        if (
+          res.headersSent ||
+          res.statusCode === 204 ||
+          res.statusCode === 304 ||
+          res.getHeader('Content-Encoding')
+        ) {
+          return origSend(body);
+        }
+        const contentType = String(res.getHeader('Content-Type') || '');
+        if (!contentType || !/(json|text|javascript|csv|xml|svg)/i.test(contentType)) {
+          return origSend(body);
+        }
+        let buf: Buffer | null = null;
+        if (typeof body === 'string') {
+          buf = Buffer.from(body, 'utf8');
+        } else if (Buffer.isBuffer(body)) {
+          buf = body;
+        }
+        if (!buf || buf.length < 1024) {
+          return origSend(body);
+        }
+        const gz = zlib.gzipSync(buf, { level: 6 });
+        if (gz.length >= buf.length) {
+          return origSend(body);
+        }
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.removeHeader('Content-Length');
+        return origSend(gz);
+      }) as Response['send'];
+    }
     next();
   });
 
@@ -2010,8 +2191,17 @@ export function createApp() {
       }
 
       const state = await readSharedWarehouseState();
-      const sinceRaw = typeof req.query.since === 'string' ? Number(req.query.since) : NaN;
+      const sinceRaw = typeof req.query.since === 'string' && req.query.since !== '' ? Number(req.query.since) : NaN;
+      const compact = req.query.compact === '1' || req.query.compact === 'true';
       const storageMode = getStorageMode();
+      const nowMs = Date.now();
+      const etag = `W/"wh-rev-${state.revision}-s${Number.isFinite(sinceRaw) ? sinceRaw : 'full'}-c${compact ? 1 : 0}"`;
+      res.setHeader('ETag', etag);
+      res.setHeader('Cache-Control', 'private, no-cache');
+      if (String(req.headers['if-none-match'] || '').trim() === etag) {
+        res.status(304).end();
+        return;
+      }
 
       if (Number.isFinite(sinceRaw) && sinceRaw >= 0 && sinceRaw >= state.revision) {
         res.json({
@@ -2019,6 +2209,44 @@ export function createApp() {
           revision: state.revision,
           updatedAt: state.updatedAt,
           updatedBy: state.updatedBy,
+          serverTimeMs: nowMs,
+          storageMode,
+        });
+        return;
+      }
+
+      if (Number.isFinite(sinceRaw) && sinceRaw > 0 && sinceRaw < state.revision) {
+        const deltas = await readWarehouseDeltas();
+        const sequence = collectContiguousDeltas(deltas, Math.floor(sinceRaw), state.revision);
+        if (sequence && sequence.length > 0) {
+          const mergedDelta = mergeSnapshotDeltas(sequence);
+          res.json({
+            changed: true,
+            mode: 'delta',
+            revision: state.revision,
+            updatedAt: state.updatedAt,
+            updatedBy: state.updatedBy,
+            serverTimeMs: nowMs,
+            delta: mergedDelta,
+            storageMode,
+          });
+          return;
+        }
+      }
+
+      if (compact) {
+        const trimmed = trimAuditLogsInWarehouses(state.warehouses, 80);
+        res.json({
+          changed: true,
+          mode: 'full',
+          compact: true,
+          revision: state.revision,
+          updatedAt: state.updatedAt,
+          updatedBy: state.updatedBy,
+          serverTimeMs: nowMs,
+          warehousesMeta: state.warehousesMeta,
+          warehouses: trimmed.warehouses,
+          auditLogsMeta: trimmed.auditLogsMeta,
           storageMode,
         });
         return;
@@ -2026,12 +2254,114 @@ export function createApp() {
 
       res.json({
         changed: true,
+        mode: 'full',
         revision: state.revision,
         updatedAt: state.updatedAt,
         updatedBy: state.updatedBy,
+        serverTimeMs: nowMs,
         warehousesMeta: state.warehousesMeta,
         warehouses: state.warehouses,
         storageMode,
+      });
+    })
+  );
+
+  app.get(
+    '/api/warehouse/audit-logs',
+    asyncHandler(async (req: Request, res: Response) => {
+      const authState = await getAppAuthSessionIfAllowed(req);
+      if (!authState.satisfied) {
+        res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
+        return;
+      }
+
+      const parsed = auditLogsQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Parameter query audit logs tidak valid.' });
+        return;
+      }
+
+      const state = await readSharedWarehouseState();
+      const queryParams = parsed.data;
+      const defaultWid = state.warehousesMeta[0]?.id || Object.keys(state.warehouses)[0] || 'gp1';
+      const warehouseId = queryParams.warehouseId || defaultWid;
+      const etagSeed = `${state.revision}:${warehouseId}:${queryParams.offset}:${queryParams.limit}:${queryParams.module || ''}:${queryParams.action || ''}:${queryParams.actor || ''}:${queryParams.from || ''}:${queryParams.to || ''}:${queryParams.q || ''}`;
+      const etag = `W/"aud-${crypto.createHash('sha1').update(etagSeed).digest('hex').slice(0, 16)}"`;
+      res.setHeader('ETag', etag);
+      res.setHeader('Cache-Control', 'private, no-cache');
+      if (String(req.headers['if-none-match'] || '').trim() === etag) {
+        res.status(304).end();
+        return;
+      }
+
+      const wh = isPlainObject(state.warehouses[warehouseId]) ? state.warehouses[warehouseId] : {};
+      const rawLogs = Array.isArray(wh.auditLogs) ? (wh.auditLogs as unknown[]).filter(isPlainObject) : [];
+      const allSorted = rawLogs.slice().sort((a, b) => {
+        const am = typeof a.timestamp_ms === 'number' ? a.timestamp_ms : 0;
+        const bm = typeof b.timestamp_ms === 'number' ? b.timestamp_ms : 0;
+        return bm - am;
+      });
+
+      const todayWib = formatServerWibDateTime(Date.now()).slice(0, 10);
+      const moduleSet = new Set<string>();
+      const actionSet = new Set<string>();
+      const actorSet = new Set<string>();
+      let todayCount = 0;
+      let deleteCount = 0;
+
+      for (const l of allSorted) {
+        const m = typeof l.module === 'string' ? l.module.trim() : '';
+        const a = typeof l.action === 'string' ? l.action.trim() : '';
+        const u = typeof l.actor === 'string' ? l.actor.trim() : '';
+        if (m) moduleSet.add(m);
+        if (a) actionSet.add(a);
+        if (u) actorSet.add(u);
+        if (typeof l.timestamp_wib === 'string' && l.timestamp_wib.startsWith(todayWib)) todayCount += 1;
+        if (a === 'SOFT_DELETE' || a === 'DELETE') deleteCount += 1;
+      }
+
+      const qLower = (queryParams.q || '').toLowerCase();
+      const filtered = allSorted.filter((l) => {
+        if (queryParams.module && queryParams.module !== 'all' && l.module !== queryParams.module) return false;
+        if (queryParams.action && queryParams.action !== 'all' && l.action !== queryParams.action) return false;
+        if (queryParams.actor && l.actor !== queryParams.actor) return false;
+        if (queryParams.from || queryParams.to) {
+          const wibStr = typeof l.timestamp_wib === 'string' ? l.timestamp_wib.trim() : '';
+          const m = /^(\d{2})\/(\d{2})\/(\d{4})/.exec(wibStr);
+          let isoDate = m ? `${m[3]}-${m[2]}-${m[1]}` : '';
+          if (!isoDate && typeof l.timestamp_ms === 'number' && Number.isFinite(l.timestamp_ms) && l.timestamp_ms > 0) {
+            const d = new Date(l.timestamp_ms + SERVER_WIB_OFFSET_MS);
+            isoDate = `${d.getUTCFullYear()}-${pad2Server(d.getUTCMonth() + 1)}-${pad2Server(d.getUTCDate())}`;
+          }
+          if (queryParams.from && isoDate && isoDate < queryParams.from) return false;
+          if (queryParams.to && isoDate && isoDate > queryParams.to) return false;
+        }
+        if (qLower) {
+          const hay = [l.timestamp_wib, l.module, l.action, l.entityId, l.entityLabel, l.summary, l.actor, l.role, l.source]
+            .map((v) => String(v ?? ''))
+            .join(' ')
+            .toLowerCase();
+          if (!hay.includes(qLower)) return false;
+        }
+        return true;
+      });
+
+      const items = filtered.slice(queryParams.offset, queryParams.offset + queryParams.limit);
+      res.json({
+        ok: true,
+        revision: state.revision,
+        warehouseId,
+        totalAll: allSorted.length,
+        totalFiltered: filtered.length,
+        todayCount,
+        deleteCount,
+        modules: Array.from(moduleSet).sort(),
+        actions: Array.from(actionSet).sort(),
+        actors: Array.from(actorSet).sort(),
+        offset: queryParams.offset,
+        limit: queryParams.limit,
+        hasMore: queryParams.offset + items.length < filtered.length,
+        items,
       });
     })
   );
@@ -2045,7 +2375,7 @@ export function createApp() {
         return;
       }
 
-      const parsed = saveWarehouseStateSchema.safeParse(req.body);
+      const parsed = saveWarehouseStateBodySchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({
           error: parsed.error.issues[0]?.message || 'Format sinkronisasi data gudang tidak valid.',
@@ -2055,7 +2385,9 @@ export function createApp() {
 
       const storageMode = getStorageMode();
       const currentState = await readSharedWarehouseState();
-      const { baseRevision, warehousesMeta, warehouses, forceOverwrite } = parsed.data;
+      const bodyData = parsed.data;
+      const baseRevision = bodyData.baseRevision;
+      const forceOverwrite = Boolean(bodyData.forceOverwrite);
 
       if (!forceOverwrite && currentState.revision > 0 && baseRevision < currentState.revision) {
         res.status(409).json({
@@ -2069,17 +2401,42 @@ export function createApp() {
 
       const actorEmail = authState.session?.sub || 'operator';
       const nowMs = Date.now();
-      const stampedWarehouses = stampServerWarehouseState(
-        currentState.warehouses || {},
-        warehouses,
-        actorEmail,
-        nowMs
-      );
+      let nextMeta: WarehouseMetaRecord[];
+      let stampedWarehouses: Record<string, Record<string, unknown>>;
+
+      if (bodyData.mode === 'delta') {
+        const applied = applyWarehouseDelta(
+          currentState.warehousesMeta,
+          currentState.warehouses || {},
+          bodyData.delta as WarehouseSnapshotDelta
+        );
+        if (!applied.warehousesMeta.length) {
+          res.status(400).json({ error: 'Daftar gudang tidak boleh kosong pada sinkronisasi delta.' });
+          return;
+        }
+        nextMeta = applied.warehousesMeta;
+        stampedWarehouses = stampServerWarehouseState(
+          currentState.warehouses || {},
+          applied.warehouses,
+          actorEmail,
+          nowMs,
+          applied.touchedWarehouseIds
+        );
+      } else {
+        nextMeta = bodyData.warehousesMeta;
+        stampedWarehouses = stampServerWarehouseState(
+          currentState.warehouses || {},
+          bodyData.warehouses,
+          actorEmail,
+          nowMs
+        );
+      }
+
       const nextState: SharedWarehouseState = {
         revision: currentState.revision + 1,
         updatedAt: nowMs,
         updatedBy: actorEmail,
-        warehousesMeta,
+        warehousesMeta: nextMeta,
         warehouses: stampedWarehouses,
       };
 
@@ -2099,12 +2456,26 @@ export function createApp() {
         await writeSharedWarehouseState(nextState);
       }
 
+      const deltaForClients = computeSnapshotDelta(
+        currentState.warehousesMeta,
+        currentState.warehouses || {},
+        nextState.warehousesMeta,
+        nextState.warehouses,
+        { preserveAuditLogs: false }
+      );
+      await appendWarehouseDelta({
+        revision: nextState.revision,
+        updatedAt: nextState.updatedAt,
+        updatedBy: nextState.updatedBy,
+        delta: deltaForClients || {},
+      });
+
       res.json({
         ok: true,
         revision: nextState.revision,
         updatedAt: nextState.updatedAt,
         updatedBy: nextState.updatedBy,
-        warehouses: nextState.warehouses,
+        serverTimeMs: nowMs,
         storageMode,
       });
     })

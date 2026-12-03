@@ -30,12 +30,28 @@ export interface CatalogMetaRecord {
   deleted_by?: string;
 }
 
+let serverClockOffsetMs = 0;
+
+export function syncServerClockOffset(serverNowMs?: unknown): void {
+  const n = Number(serverNowMs);
+  if (!Number.isFinite(n) || n < 1577836800000) return;
+  const nextOffset = n - Date.now();
+  // Smooth small jitter (<2s) while correcting real skew immediately
+  if (Math.abs(nextOffset - serverClockOffsetMs) >= 1500) {
+    serverClockOffsetMs = nextOffset;
+  }
+}
+
+export function getSyncedNowMs(): number {
+  return Date.now() + serverClockOffsetMs;
+}
+
 function pad2(n: number): string {
   return String(Math.floor(Math.abs(n))).padStart(2, '0');
 }
 
 function toEpochMs(input?: unknown): number | null {
-  if (input === undefined || input === null || input === '') return Date.now();
+  if (input === undefined || input === null || input === '') return getSyncedNowMs();
   if (typeof input === 'number') {
     return Number.isFinite(input) && input > 0 ? input : null;
   }
@@ -117,7 +133,7 @@ export function formatWibTime(input?: unknown): string {
 }
 
 export function todayWibISO(nowMs?: number): string {
-  const ms = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const ms = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : getSyncedNowMs();
   const wib = new Date(ms + WIB_OFFSET_MS);
   return `${wib.getUTCFullYear()}-${pad2(wib.getUTCMonth() + 1)}-${pad2(wib.getUTCDate())}`;
 }
@@ -125,6 +141,21 @@ export function todayWibISO(nowMs?: number): string {
 export function parseWibDateTimeToMs(val?: unknown): number {
   const ms = toEpochMs(val);
   return ms !== null && val !== undefined && val !== null && val !== '' ? ms : 0;
+}
+
+export function formatElapsedHMS(startInput: unknown, endInput?: unknown): string {
+  const startMs = parseWibDateTimeToMs(startInput);
+  if (!startMs) return '00:00:00';
+  const endMs =
+    endInput !== undefined && endInput !== null && endInput !== ''
+      ? parseWibDateTimeToMs(endInput)
+      : getSyncedNowMs();
+  if (!endMs) return '00:00:00';
+  const totalSec = Math.max(0, Math.floor((endMs - startMs) / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  return `${String(hours).padStart(2, '0')}:${pad2(mins)}:${pad2(secs)}`;
 }
 
 export function formatLegacyOrWibTimestamp(val?: unknown, fallbackTgl?: string): string {
@@ -791,8 +822,9 @@ export function reconcileMutationsAndAuditLogs(
 }
 
 export function syncLiveWibClockElements(): void {
-  if (typeof document === 'undefined') return;
-  const wibFull = formatWibDateTime(Date.now()) + ' WIB';
+  if (typeof document === 'undefined' || document.hidden) return;
+  const nowMs = getSyncedNowMs();
+  const wibFull = formatWibDateTime(nowMs) + ' WIB';
   const hdrClock = document.getElementById('hdr-wib-clock');
   if (hdrClock && hdrClock.textContent !== wibFull) {
     hdrClock.textContent = wibFull;
@@ -806,14 +838,53 @@ export function syncLiveWibClockElements(): void {
       el.textContent = wibFull;
     }
   });
+  document.querySelectorAll('[data-live-duration-start]').forEach((el) => {
+    const startAttr = el.getAttribute('data-live-duration-start');
+    if (!startAttr) return;
+    const endAttr = el.getAttribute('data-live-duration-end');
+    const prefix = el.getAttribute('data-live-duration-prefix') || '';
+    const formatted = prefix + formatElapsedHMS(startAttr, endAttr || nowMs);
+    if (el.textContent !== formatted) {
+      el.textContent = formatted;
+    }
+  });
 }
 
 let wibClockTimer: ReturnType<typeof setInterval> | null = null;
+let wibVisibilityListener: (() => void) | null = null;
+let wibPageHideListener: (() => void) | null = null;
+
+export function stopLiveWibClockTicker(): void {
+  if (wibClockTimer !== null) {
+    clearInterval(wibClockTimer);
+    wibClockTimer = null;
+  }
+  if (typeof document !== 'undefined' && wibVisibilityListener) {
+    document.removeEventListener('visibilitychange', wibVisibilityListener);
+    wibVisibilityListener = null;
+  }
+  if (typeof window !== 'undefined' && wibPageHideListener) {
+    window.removeEventListener('pagehide', wibPageHideListener);
+    wibPageHideListener = null;
+  }
+}
 
 export function startLiveWibClockTicker(): void {
   syncLiveWibClockElements();
   if (typeof window === 'undefined' || wibClockTimer !== null) return;
   wibClockTimer = setInterval(syncLiveWibClockElements, 1000);
+  if (typeof document !== 'undefined' && !wibVisibilityListener) {
+    wibVisibilityListener = () => {
+      if (!document.hidden) syncLiveWibClockElements();
+    };
+    document.addEventListener('visibilitychange', wibVisibilityListener);
+  }
+  if (!wibPageHideListener) {
+    wibPageHideListener = () => {
+      stopLiveWibClockTicker();
+    };
+    window.addEventListener('pagehide', wibPageHideListener);
+  }
 }
 
 // Keep uid export referenced for callers needing uniform audit IDs if needed

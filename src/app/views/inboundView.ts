@@ -1,4 +1,4 @@
-import { filterActiveRecords, formatLegacyOrWibTimestamp, formatWibDateTime, getRecordCreator, getRecordTxTimestamp, getRecordUpdatedTimestamp, isRecordDeleted, recordAuditEvent, stampSoftDeleteMetadata, stampUpdateMetadata } from '../core/auditTimestamp.ts';
+import { filterActiveRecords, formatElapsedHMS, formatLegacyOrWibTimestamp, formatWibDateTime, getRecordCreator, getRecordTxTimestamp, getRecordUpdatedTimestamp, isRecordDeleted, recordAuditEvent, stampSoftDeleteMetadata, stampUpdateMetadata } from '../core/auditTimestamp.ts';
 import { getMasukInboundMatch, isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
 import { computeWarehouseAnalysis } from '../core/stockEngine.ts';
 import {
@@ -312,23 +312,28 @@ export function renderInbound(root, d, _an) {
         var rowSuppliers = warehouseSuppliers.slice();
         if (supName && !rowSuppliers.includes(supName)) rowSuppliers.push(supName);
 
+        var txRawStart = getRecordTxTimestamp(r);
+        var doneEndAttr = isDone && r.ancanthoAt ? formatLegacyOrWibTimestamp(r.ancanthoAt, r.tgl || '') : '';
+        var durText = formatElapsedHMS(txRawStart, doneEndAttr || undefined);
+        var durTag = isDone
+          ? '<div class="muted mono" style="font-size:11px">Durasi: ' + esc(durText) + '</div>'
+          : '<div class="muted mono" style="font-size:11px" data-live-duration-start="' + esc(txRawStart) + '" data-live-duration-prefix="Durasi: ">Durasi: ' + esc(durText) + '</div>';
+
         html += '<tr>' +
           '<td style="text-align:center">' +
           (isDone
             ? '<input type="checkbox" class="masuk-chk" checked disabled title="Sudah Done" aria-label="Sudah Done" />'
             : '<input type="checkbox" class="masuk-chk" data-admin-chk="' + esc(r.id) + '" data-done="false" aria-label="Pilih baris surat jalan untuk Bulk Submit" />') +
           '</td>' +
-          '<td><div><strong>' + esc(getRecordCreator(r)) + '</strong></div><div class="muted mono ts-cell">' + esc(getRecordTxTimestamp(r)) + '</div><div class="muted mono" style="font-size:11px">Ubah: ' + esc(getRecordUpdatedTimestamp(r)) + '</div><div style="margin-top:4px"><span class="masuk-loc-pill">' + esc(r.lok || '-') + '</span></div></td>' +
+          '<td><div><strong>' + esc(getRecordCreator(r)) + '</strong></div><div class="muted mono ts-cell">' + esc(txRawStart) + '</div><div class="muted mono" style="font-size:11px">Ubah: ' + esc(getRecordUpdatedTimestamp(r)) + '</div>' + durTag + '<div style="margin-top:4px"><span class="masuk-loc-pill">' + esc(r.lok || '-') + '</span></div></td>' +
           '<td><div class="mono" style="font-size:12px">' + esc(r.barcode || r.sku || '-') + '</div><div style="font-size:12.5px">' + esc(r.nama || '-') + '</div>' + (r.exp ? '<div class="num" style="font-size:11.5px;margin-top:2px">Exp: ' + esc(r.exp) + expBadge + '</div>' : '') + '</td>' +
           '<td class="right num"><strong>+' + fmtNum(r.qty) + '</strong></td>' +
           '<td><div class="sj-qty-stack">' +
-          (hasMultiRackAuto
-            ? '<div class="num"><strong>' + fmtNum(im.inboundQty) + '</strong></div>' +
-              (im.expiryMismatch ? '<div class="muted" style="font-size:11px">Expiry berbeda</div>' : '')
-            : '<input type="text" inputmode="decimal" class="input num masuk-admin-inp" data-admin-inbound="' + esc(r.id) + '" data-sk-qty="' + esc(r.qty) + '" value="' + esc(rowInbVal) + '" placeholder="Qty SJ…" aria-label="Qty Surat Jalan"' + (isDone ? ' disabled' : '') + ' />' +
-              (im.multipleDocuments ? '<div class="muted" style="font-size:11px">Beberapa dokumen</div>' : '')) +
+          '<input type="text" inputmode="decimal" class="input num masuk-admin-inp" data-admin-inbound="' + esc(r.id) + '" data-sk-qty="' + esc(r.qty) + '" value="' + esc(rowInbVal) + '" placeholder="Qty SJ…" aria-label="Qty Surat Jalan"' + (isDone ? ' disabled title="Klik Batal untuk mengubah Qty Surat Jalan"' : '') + ' />' +
+          (im.multipleDocuments ? '<div class="muted" style="font-size:11px">Beberapa dokumen</div>' : '') +
+          (im.expiryMismatch ? '<div class="muted" style="font-size:11px">Expiry berbeda</div>' : '') +
           '<span data-match-badge="' + esc(r.id) + '" class="badge ' + im.cls + '">' + esc(im.label) + '</span>' +
-          (hasMultiRackAuto ? '<div class="muted" style="font-size:11px">Total Masuk: ' + fmtNum(im.countedQty) + '</div>' : '') +
+          (hasMultiRackAuto ? '<div class="muted" style="font-size:11px">Total Masuk: ' + fmtNum(im.countedQty) + ' · Auto SJ: ' + fmtNum(im.inboundQty) + '</div>' : '') +
           '</div></td>' +
           '<td><div class="sj-row-grid">' +
           '<select class="input masuk-admin-inp" data-admin-supplier="' + esc(r.id) + '" data-prev-supplier="' + esc(supName) + '" aria-label="Supplier"' + (isDone ? ' disabled' : '') + '>' +
@@ -814,8 +819,9 @@ export function renderInbound(root, d, _an) {
     if (!target) return;
     var autoMatch = getAdminInboundMatches(dNow.masuk || [], dNow.inboundRegister || [])(target);
     var hasMultiRackAuto = Boolean(autoMatch.auto && autoMatch.countedQty !== Number(target.qty));
-    var countedQty = hasMultiRackAuto ? autoMatch.countedQty : Number(target.qty || 0);
-    if (parsedInb === null && autoMatch.hasInbound) {
+    var usingAutoMultiRackQty = hasMultiRackAuto && parsedInb !== null && parsedInb === Number(autoMatch.inboundQty);
+    var countedQty = usingAutoMultiRackQty ? autoMatch.countedQty : Number(target.qty || 0);
+    if (nextDone && !onlyUpdateFields && parsedInb === null && autoMatch.hasInbound) {
       parsedInb = Number(autoMatch.inboundQty);
     }
 
@@ -861,7 +867,7 @@ export function renderInbound(root, d, _an) {
 
     function commitAdminSave() {
       var beforeAdmin = Object.assign({}, target);
-      if (!hasMultiRackAuto) target.inboundQty = parsedInb;
+      target.inboundQty = parsedInb;
       target.ancanthoKet = ketVal;
       target.supplier = supVal;
       target.po_delivery_number = poVal;

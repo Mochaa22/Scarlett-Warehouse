@@ -67,6 +67,7 @@ export interface SharedSyncState {
   pendingRender: boolean;
   lastEditNoticeAt: number;
   initialCloudLoaded?: boolean;
+  auditLogsMeta?: Record<string, { total: number; returned: number }>;
 }
 
 export interface AuthStatusCache {

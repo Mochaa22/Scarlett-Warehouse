@@ -1,7 +1,7 @@
 import {
+  flushSharedSyncPush,
   isUserEditingFormInView,
   pullSharedWarehouseState,
-  pushSharedWarehouseState,
   saveRegistry,
   startSharedSyncLoop,
   stopSharedSyncLoop,
@@ -433,22 +433,29 @@ export async function initAppAuthGate(_hadValidLocalSession?: boolean) {
   });
 
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden && appState.appAuthStatusCache.authenticated) {
-      if (appState.sharedSyncState.pending) void pushSharedWarehouseState();
+    if (!appState.appAuthStatusCache.authenticated) return;
+    if (document.hidden) {
+      flushSharedSyncPush();
+    } else {
+      if (appState.sharedSyncState.pending) flushSharedSyncPush();
       else void pullSharedWarehouseState(false);
     }
   });
 
+  window.addEventListener('pagehide', function () {
+    flushSharedSyncPush();
+  });
+
   window.addEventListener('online', function () {
     if (appState.appAuthStatusCache.authenticated) {
-      if (appState.sharedSyncState.pending) void pushSharedWarehouseState();
+      if (appState.sharedSyncState.pending) flushSharedSyncPush();
       else void pullSharedWarehouseState(false);
     }
   });
 
   window.addEventListener('focus', function () {
     if (appState.appAuthStatusCache.authenticated) {
-      if (appState.sharedSyncState.pending) void pushSharedWarehouseState();
+      if (appState.sharedSyncState.pending) flushSharedSyncPush();
     }
   });
 

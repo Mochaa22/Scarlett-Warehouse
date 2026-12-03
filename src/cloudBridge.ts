@@ -1,3 +1,5 @@
+import { syncServerClockOffset } from './app/core/auditTimestamp.ts';
+import type { WarehouseSnapshotDelta } from './app/core/warehouseDelta.ts';
 import { auth } from './firebase.ts';
 import {
   deleteRoleAssignment,
@@ -37,12 +39,46 @@ export interface WarehouseMetaRecord {
 
 export interface SharedWarehouseStateResponse {
   changed: boolean;
+  mode?: 'full' | 'delta';
+  compact?: boolean;
   revision: number;
   updatedAt: number;
   updatedBy: string;
+  serverTimeMs?: number;
   warehousesMeta?: WarehouseMetaRecord[];
   warehouses?: Record<string, Record<string, unknown>>;
+  delta?: WarehouseSnapshotDelta;
+  auditLogsMeta?: Record<string, { total: number; returned: number }>;
   storageMode: StorageMode;
+}
+
+export interface AuditLogsQueryParams {
+  warehouseId: string;
+  offset?: number;
+  limit?: number;
+  module?: string;
+  action?: string;
+  actor?: string;
+  from?: string;
+  to?: string;
+  q?: string;
+}
+
+export interface AuditLogsPageResponse {
+  ok: boolean;
+  revision: number;
+  warehouseId: string;
+  totalAll: number;
+  totalFiltered: number;
+  todayCount: number;
+  deleteCount: number;
+  modules: string[];
+  actions: string[];
+  actors: string[];
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+  items: Array<Record<string, unknown>>;
 }
 
 export interface SaveWarehouseStateResult {
@@ -51,6 +87,7 @@ export interface SaveWarehouseStateResult {
   revision: number;
   updatedAt: number;
   updatedBy: string;
+  serverTimeMs?: number;
   storageMode: StorageMode;
 }
 
@@ -185,30 +222,109 @@ function getPinSessionRoleFromToken(pinToken: string | null | undefined): 'admin
   }
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    credentials: 'include',
-    ...init,
-    headers: {
-      'X-Requested-With': 'XMLHttpRequest',
-      ...(init?.headers || {}),
-    },
-  });
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!res.ok) {
-    const err = new Error(
-      typeof data.error === 'string' && data.error
-        ? data.error
-        : `Permintaan server gagal (${res.status})`
-    ) as Error & { status?: number; needsSetup?: boolean; conflict?: boolean; latest?: unknown; storageMode?: string };
-    err.status = res.status;
-    if (typeof data.needsSetup === 'boolean') err.needsSetup = data.needsSetup;
-    if (typeof data.conflict === 'boolean') err.conflict = data.conflict;
-    if (data.latest && typeof data.latest === 'object') err.latest = data.latest;
-    if (typeof data.storageMode === 'string') err.storageMode = data.storageMode;
-    throw err;
+interface RequestJsonOptions {
+  useEtag?: boolean;
+  dedupKey?: string;
+}
+
+const etagResponseCache = new Map<string, { etag: string; data: unknown }>();
+const inflightGetMap = new Map<string, Promise<unknown>>();
+const shortGetTtlCache = new Map<string, { expiresAt: number; data: unknown }>();
+
+function clearBridgeCaches(prefix?: string): void {
+  if (!prefix) {
+    etagResponseCache.clear();
+    shortGetTtlCache.clear();
+    return;
   }
-  return data as T;
+  for (const k of etagResponseCache.keys()) {
+    if (k.includes(prefix)) etagResponseCache.delete(k);
+  }
+  for (const k of shortGetTtlCache.keys()) {
+    if (k.includes(prefix)) shortGetTtlCache.delete(k);
+  }
+}
+
+async function requestJson<T>(url: string, init?: RequestInit, opts?: RequestJsonOptions): Promise<T> {
+  const method = String(init?.method || 'GET').toUpperCase();
+  const rawHeaders = (init?.headers || {}) as Record<string, string>;
+  const authScope = rawHeaders['X-App-Auth'] ? rawHeaders['X-App-Auth'].slice(0, 24) : 'cookie';
+  const cacheKey = `${authScope}|${url}`;
+
+  if (method === 'GET' && opts?.dedupKey) {
+    const existing = inflightGetMap.get(cacheKey);
+    if (existing) {
+      return existing as Promise<T>;
+    }
+  }
+
+  const runFetch = async (): Promise<T> => {
+    const reqHeaders: Record<string, string> = {
+      'X-Requested-With': 'XMLHttpRequest',
+      ...rawHeaders,
+    };
+    const cachedEtag = method === 'GET' && opts?.useEtag ? etagResponseCache.get(cacheKey) : undefined;
+    if (cachedEtag?.etag) {
+      reqHeaders['If-None-Match'] = cachedEtag.etag;
+    }
+
+    const res = await fetch(url, {
+      credentials: 'include',
+      ...init,
+      headers: reqHeaders,
+    });
+
+    const serverTimeHeader = res.headers.get('X-Server-Time');
+    if (serverTimeHeader) {
+      syncServerClockOffset(Number(serverTimeHeader));
+    }
+
+    if (res.status === 304 && cachedEtag) {
+      return cachedEtag.data as T;
+    }
+
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (typeof data.serverTimeMs === 'number') {
+      syncServerClockOffset(data.serverTimeMs);
+    }
+
+    if (!res.ok) {
+      const err = new Error(
+        typeof data.error === 'string' && data.error
+          ? data.error
+          : `Permintaan server gagal (${res.status})`
+      ) as Error & { status?: number; needsSetup?: boolean; conflict?: boolean; latest?: unknown; storageMode?: string };
+      err.status = res.status;
+      if (typeof data.needsSetup === 'boolean') err.needsSetup = data.needsSetup;
+      if (typeof data.conflict === 'boolean') err.conflict = data.conflict;
+      if (data.latest && typeof data.latest === 'object') err.latest = data.latest;
+      if (typeof data.storageMode === 'string') err.storageMode = data.storageMode;
+      throw err;
+    }
+
+    if (method === 'GET' && opts?.useEtag) {
+      const etag = res.headers.get('ETag');
+      if (etag) {
+        if (etagResponseCache.size > 40) {
+          const oldest = etagResponseCache.keys().next().value;
+          if (oldest !== undefined) etagResponseCache.delete(oldest);
+        }
+        etagResponseCache.set(cacheKey, { etag, data });
+      }
+    }
+
+    return data as T;
+  };
+
+  if (method === 'GET' && opts?.dedupKey) {
+    const p = runFetch().finally(() => {
+      inflightGetMap.delete(cacheKey);
+    });
+    inflightGetMap.set(cacheKey, p);
+    return p;
+  }
+
+  return runFetch();
 }
 
 function buildAuthHeaders(authToken?: string | null, pinToken?: string | null): Record<string, string> {
@@ -260,10 +376,32 @@ export function initCloudBridge(): void {
         storageMode: StorageMode;
         hasSessionSecret: boolean;
       }> {
-        return requestJson('/api/auth/status', {
-          method: 'GET',
-          headers: buildAuthHeaders(authToken),
-        });
+        type AuthStatusRes = {
+          configured: boolean;
+          envManaged: boolean;
+          authenticated: boolean;
+          email: string | null;
+          role: 'stockkeeper' | 'admin' | 'super_admin' | null;
+          rememberDevice: boolean;
+          token: string | null;
+          storageMode: StorageMode;
+          hasSessionSecret: boolean;
+        };
+        const ttlKey = `auth_status|${authToken ? authToken.slice(0, 24) : 'cookie'}`;
+        const hit = shortGetTtlCache.get(ttlKey);
+        if (hit && Date.now() < hit.expiresAt) {
+          return hit.data as AuthStatusRes;
+        }
+        const res = await requestJson<AuthStatusRes>(
+          '/api/auth/status',
+          {
+            method: 'GET',
+            headers: buildAuthHeaders(authToken),
+          },
+          { dedupKey: 'auth_status' }
+        );
+        shortGetTtlCache.set(ttlKey, { expiresAt: Date.now() + 5000, data: res });
+        return res;
       },
 
       async setup(payload: {
@@ -277,6 +415,7 @@ export function initCloudBridge(): void {
         expiresAt: number;
         rememberDevice: boolean;
       }> {
+        clearBridgeCaches();
         return requestJson('/api/auth/setup', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -295,6 +434,7 @@ export function initCloudBridge(): void {
         expiresAt: number;
         rememberDevice: boolean;
       }> {
+        clearBridgeCaches();
         return requestJson('/api/auth/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -303,6 +443,7 @@ export function initCloudBridge(): void {
       },
 
       async logout(): Promise<{ ok: boolean }> {
+        clearBridgeCaches();
         return requestJson('/api/auth/logout', {
           method: 'POST',
         });
@@ -433,10 +574,29 @@ export function initCloudBridge(): void {
         sessionRole: 'admin' | 'super_admin' | null;
       }> {
         if (!auth.currentUser) {
-          return requestJson('/api/pin/status', {
-            method: 'GET',
-            headers: buildAuthHeaders(authToken, pinToken),
-          });
+          type PinStatusRes = {
+            configured: boolean;
+            envManaged: boolean;
+            hasAdminPin: boolean;
+            hasSuperAdminPin: boolean;
+            sessionValid: boolean;
+            sessionRole: 'admin' | 'super_admin' | null;
+          };
+          const ttlKey = `pin_status|${authToken ? authToken.slice(0, 24) : 'cookie'}|${pinToken ? pinToken.slice(0, 16) : ''}`;
+          const hit = shortGetTtlCache.get(ttlKey);
+          if (hit && Date.now() < hit.expiresAt) {
+            return hit.data as PinStatusRes;
+          }
+          const res = await requestJson<PinStatusRes>(
+            '/api/pin/status',
+            {
+              method: 'GET',
+              headers: buildAuthHeaders(authToken, pinToken),
+            },
+            { dedupKey: 'pin_status' }
+          );
+          shortGetTtlCache.set(ttlKey, { expiresAt: Date.now() + 5000, data: res });
+          return res;
         }
         const st = await getFirestorePinStatus();
         const sessionRole = getPinSessionRoleFromToken(pinToken);
@@ -455,6 +615,7 @@ export function initCloudBridge(): void {
         pinToken: string | null,
         authToken?: string | null
       ): Promise<{ token: string; role: 'admin' | 'super_admin'; expiresAt: number }> {
+        clearBridgeCaches('pin_status');
         if (!auth.currentUser) {
           return requestJson('/api/pin/setup', {
             method: 'POST',
@@ -479,6 +640,7 @@ export function initCloudBridge(): void {
         pin: string,
         authToken?: string | null
       ): Promise<{ token: string; role: 'admin' | 'super_admin'; expiresAt: number }> {
+        clearBridgeCaches('pin_status');
         if (!auth.currentUser) {
           return requestJson('/api/pin/verify', {
             method: 'POST',
@@ -499,20 +661,26 @@ export function initCloudBridge(): void {
         authToken?: string | null
       ): Promise<SharedWarehouseStateResponse> {
         if (!auth.currentUser) {
-          const qs =
-            typeof since === 'number' && Number.isFinite(since) && since >= 0
-              ? `?since=${encodeURIComponent(String(since))}`
-              : '';
-          return requestJson<SharedWarehouseStateResponse>(`/api/warehouse/state${qs}`, {
-            method: 'GET',
-            headers: buildAuthHeaders(authToken),
-          });
+          const sp = new URLSearchParams();
+          sp.set('compact', '1');
+          if (typeof since === 'number' && Number.isFinite(since) && since >= 0) {
+            sp.set('since', String(since));
+          }
+          return requestJson<SharedWarehouseStateResponse>(
+            `/api/warehouse/state?${sp.toString()}`,
+            {
+              method: 'GET',
+              headers: buildAuthHeaders(authToken),
+            },
+            { useEtag: true, dedupKey: 'warehouse_state' }
+          );
         }
         const snap = await pullAllWarehousesFromFirestore();
         lastFirestoreSnap = JSON.parse(JSON.stringify(snap)) as CloudWarehouseSnapshot;
         localSyncSeq += 1;
         return {
           changed: true,
+          mode: 'full',
           revision: localSyncSeq,
           updatedAt: Date.now(),
           updatedBy: auth.currentUser?.email || '',
@@ -522,36 +690,73 @@ export function initCloudBridge(): void {
         };
       },
 
+      async getAuditLogs(
+        params: AuditLogsQueryParams,
+        authToken?: string | null
+      ): Promise<AuditLogsPageResponse> {
+        const sp = new URLSearchParams();
+        sp.set('warehouseId', params.warehouseId);
+        if (typeof params.offset === 'number') sp.set('offset', String(params.offset));
+        if (typeof params.limit === 'number') sp.set('limit', String(params.limit));
+        if (params.module && params.module !== 'all') sp.set('module', params.module);
+        if (params.action && params.action !== 'all') sp.set('action', params.action);
+        if (params.actor) sp.set('actor', params.actor);
+        if (params.from) sp.set('from', params.from);
+        if (params.to) sp.set('to', params.to);
+        if (params.q) sp.set('q', params.q);
+        return requestJson<AuditLogsPageResponse>(
+          `/api/warehouse/audit-logs?${sp.toString()}`,
+          {
+            method: 'GET',
+            headers: buildAuthHeaders(authToken),
+          },
+          { useEtag: true, dedupKey: 'audit_logs' }
+        );
+      },
+
       async saveState(
         payload: {
+          mode?: 'full' | 'delta';
           baseRevision?: number;
-          warehousesMeta: WarehouseMetaRecord[];
-          warehouses: Record<string, Record<string, unknown>>;
+          warehousesMeta?: WarehouseMetaRecord[];
+          warehouses?: Record<string, Record<string, unknown>>;
+          delta?: WarehouseSnapshotDelta;
         },
         authToken?: string | null
       ): Promise<SaveWarehouseStateResult> {
         if (!auth.currentUser) {
-          return requestJson<SaveWarehouseStateResult>('/api/warehouse/state', {
+          const bodyObj =
+            payload.mode === 'delta' && payload.delta
+              ? {
+                  mode: 'delta',
+                  baseRevision: Number(payload.baseRevision || 0),
+                  delta: payload.delta,
+                }
+              : {
+                  mode: 'full',
+                  baseRevision: Number(payload.baseRevision || 0),
+                  warehousesMeta: payload.warehousesMeta || [],
+                  warehouses: payload.warehouses || {},
+                };
+          const saved = await requestJson<SaveWarehouseStateResult>('/api/warehouse/state', {
             method: 'PUT',
             headers: {
               'Content-Type': 'application/json',
               ...buildAuthHeaders(authToken),
             },
-            body: JSON.stringify({
-              baseRevision: Number(payload.baseRevision || 0),
-              warehousesMeta: payload.warehousesMeta,
-              warehouses: payload.warehouses,
-            }),
+            body: JSON.stringify(bodyObj),
           });
+          clearBridgeCaches('/api/warehouse/');
+          return saved;
         }
         const nextSnap: CloudWarehouseSnapshot = {
-          warehousesMeta: payload.warehousesMeta.map((m, idx) => ({
+          warehousesMeta: (payload.warehousesMeta || []).map((m, idx) => ({
             id: m.id,
             nama: m.nama,
             legacy: Boolean(m.legacy),
             order: idx,
           })),
-          warehouses: payload.warehouses as unknown as CloudWarehouseSnapshot['warehouses'],
+          warehouses: (payload.warehouses || {}) as unknown as CloudWarehouseSnapshot['warehouses'],
         };
         await pushWarehouseSnapshotDiffToFirestore(lastFirestoreSnap, nextSnap);
         lastFirestoreSnap = JSON.parse(JSON.stringify(nextSnap)) as CloudWarehouseSnapshot;

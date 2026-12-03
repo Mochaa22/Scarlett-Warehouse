@@ -5,6 +5,7 @@ import { waitForCloudBridge } from '../ui/rbac.ts';
 import { defaultCutoffISO, normBarcode, normLoc, normSku } from '../utils/format.ts';
 import { getCurrentActorName, parseWibDateTimeToMs, reconcileMutationsAndAuditLogs, trimAuditLogs } from './auditTimestamp.ts';
 import { migrateLegacySuratJalanList } from './suratJalan.ts';
+import { applyClientSnapshotDelta, computeClientSnapshotDelta } from './warehouseDelta.ts';
 
 export function loadRegistry() {
   var reg = safeGet(REG_KEY, null);
@@ -208,10 +209,31 @@ export function triggerRenderOrDefer() {
 }
 
 export function applySharedStateLocally(remote) {
-  if (!remote || !Array.isArray(remote.warehousesMeta) || remote.warehousesMeta.length === 0) return;
+  if (!remote) return;
+  if (remote.auditLogsMeta && typeof remote.auditLogsMeta === 'object') {
+    appState.sharedSyncState.auditLogsMeta = remote.auditLogsMeta;
+  }
+
+  let resolvedMeta = remote.warehousesMeta;
+  let resolvedWarehouses = remote.warehouses;
+  let touchedIds: Set<string> | null = null;
+
+  if (remote.mode === 'delta' && remote.delta) {
+    const localSnap = buildSharedSnapshotFromLocal();
+    const applied = applyClientSnapshotDelta(
+      localSnap.warehousesMeta,
+      localSnap.warehouses,
+      remote.delta
+    );
+    resolvedMeta = applied.warehousesMeta;
+    resolvedWarehouses = applied.warehouses;
+    touchedIds = new Set(Object.keys((remote.delta && remote.delta.warehouses) || {}));
+  }
+
+  if (!Array.isArray(resolvedMeta) || resolvedMeta.length === 0) return;
   var prevCur = appState.W.cur;
   var prevIds = appState.W.list.map(function (w) { return w.id; });
-  appState.W.list = remote.warehousesMeta.map(function (w) {
+  appState.W.list = resolvedMeta.map(function (w) {
     return { id: w.id, nama: w.nama, legacy: Boolean(w.legacy) };
   });
   if (!appState.W.list.some(function (w) { return w.id === prevCur; })) {
@@ -227,7 +249,8 @@ export function applySharedStateLocally(remote) {
   });
 
   appState.W.list.forEach(function (w) {
-    var incoming = remote.warehouses && remote.warehouses[w.id];
+    if (touchedIds && !touchedIds.has(w.id)) return;
+    var incoming = resolvedWarehouses && resolvedWarehouses[w.id];
     var mergedWh = Object.assign(defaultWhData(), incoming || {});
     writeWarehouseData(w.id, mergedWh, true);
   });
@@ -418,6 +441,13 @@ function refreshRealtimeSubscription() {
   });
 }
 
+const POLL_BASE_MS = 30000;
+const POLL_STEP_MS = 15000;
+const POLL_MAX_MS = 60000;
+const PULL_BACKGROUND_COOLDOWN_MS = 10000;
+let adaptivePollDelayMs = POLL_BASE_MS;
+let lastBackgroundPullAt = 0;
+
 export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
   var cloud = await waitForCloudBridge(2000);
   if (!appState.appAuthStatusCache.authenticated || !cloud || !cloud.warehouse) return;
@@ -448,15 +478,39 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
   var hadPendingBefore = appState.sharedSyncState.pending;
   try {
     var localSnap = buildSharedSnapshotFromLocal();
-    var baseRev = appState.sharedSyncState.revision;
-    var res = await window.__sgpCloud.warehouse.saveState(
-      {
-        baseRevision: baseRev,
-        warehousesMeta: localSnap.warehousesMeta,
-        warehouses: localSnap.warehouses
-      },
-      appState.appAuthToken || null
-    );
+    var baseRev = Number(appState.sharedSyncState.revision || 0);
+    var baseSnap = appState.sharedSyncState.lastSyncedSnapshot || appState.sharedSyncState.snapshot || null;
+    var canDelta =
+      !forceInitialPush &&
+      baseRev > 0 &&
+      Boolean(baseSnap && baseSnap.warehouses) &&
+      appState.sharedSyncState.storageMode !== 'firestore';
+    var deltaPayload = canDelta ? computeClientSnapshotDelta(baseSnap, localSnap) : null;
+
+    if (canDelta && deltaPayload && Object.keys(deltaPayload).length === 0) {
+      appState.sharedSyncState.pending = false;
+      appState.sharedSyncState.dirty = false;
+      appState.sharedSyncState.retryDelayMs = 2000;
+      appState.sharedSyncState.lastError = '';
+      saveSyncPersistence(false);
+      return;
+    }
+
+    var savePayload =
+      canDelta && deltaPayload
+        ? {
+            mode: 'delta' as const,
+            baseRevision: baseRev,
+            delta: deltaPayload,
+          }
+        : {
+            mode: 'full' as const,
+            baseRevision: baseRev,
+            warehousesMeta: localSnap.warehousesMeta,
+            warehouses: localSnap.warehouses,
+          };
+
+    var res = await window.__sgpCloud.warehouse.saveState(savePayload, appState.appAuthToken || null);
 
     var targetLabel = appState.sharedSyncState.storageMode === 'firestore'
       ? 'Firebase'
@@ -469,6 +523,7 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
       appState.sharedSyncState.pending = false;
       appState.sharedSyncState.retryDelayMs = 2000;
       appState.sharedSyncState.lastError = '';
+      adaptivePollDelayMs = POLL_BASE_MS;
       if (res.storageMode) appState.sharedSyncState.storageMode = res.storageMode;
       targetLabel = appState.sharedSyncState.storageMode === 'firestore'
         ? 'Firebase'
@@ -492,9 +547,9 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
       void syncAppAuthStatus(true);
     } else if (err && (err.status === 409 || err.conflict) && err.latest && Array.isArray(err.latest.warehousesMeta)) {
       var remoteLatest = err.latest;
-      var baseSnap = appState.sharedSyncState.lastSyncedSnapshot || appState.sharedSyncState.snapshot || safeGet(SYNC_BASE_KEY, null) || null;
+      var conflictBaseSnap = appState.sharedSyncState.lastSyncedSnapshot || appState.sharedSyncState.snapshot || safeGet(SYNC_BASE_KEY, null) || null;
       var localSnapConflict = buildSharedSnapshotFromLocal();
-      var mergedSnap = mergeSnapshots3Way(baseSnap, localSnapConflict, remoteLatest);
+      var mergedSnap = mergeSnapshots3Way(conflictBaseSnap, localSnapConflict, remoteLatest);
       applySharedStateLocally({
         revision: Number(remoteLatest.revision || 0),
         warehousesMeta: mergedSnap.warehousesMeta,
@@ -509,6 +564,7 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
       try {
         var resolvedRes = await window.__sgpCloud.warehouse.saveState(
           {
+            mode: 'full',
             baseRevision: Number(remoteLatest.revision || 0),
             warehousesMeta: mergedSnap.warehousesMeta,
             warehouses: mergedSnap.warehouses
@@ -524,6 +580,7 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
           appState.sharedSyncState.retryDelayMs = 2000;
           appState.sharedSyncState.lastError = '';
           appState.sharedSyncState.offlineNotified = false;
+          adaptivePollDelayMs = POLL_BASE_MS;
           if (resolvedRes.storageMode) appState.sharedSyncState.storageMode = resolvedRes.storageMode;
           saveSyncPersistence(true);
           refreshRealtimeSubscription();
@@ -566,6 +623,9 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
     }
     return;
   }
+  if (isInitialOrManual === false && Date.now() - lastBackgroundPullAt < PULL_BACKGROUND_COOLDOWN_MS) {
+    return;
+  }
   if (appState.sharedSyncState.pending && appState.sharedSyncState.initialCloudLoaded) {
     if (isInitialOrManual === 'manual') {
       await pushSharedWarehouseState();
@@ -582,8 +642,12 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
   }
   if (appState.sharedSyncState.inFlight || appState.sharedSyncState.dirty || appState.sharedSyncState.pushTimer) return;
   appState.sharedSyncState.inFlight = true;
+  if (isInitialOrManual === false) {
+    lastBackgroundPullAt = Date.now();
+  }
   try {
-    var sinceParam = isInitialOrManual === 'manual' ? null : appState.sharedSyncState.revision;
+    var curRev = Number(appState.sharedSyncState.revision || 0);
+    var sinceParam = isInitialOrManual === 'manual' ? (curRev > 0 ? curRev : null) : curRev;
     var res = await window.__sgpCloud.warehouse.getState(sinceParam, appState.appAuthToken || null);
     if (res && res.storageMode) {
       appState.sharedSyncState.storageMode = res.storageMode;
@@ -592,15 +656,41 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
     if (!res) return;
     if (res.changed === false) {
       appState.sharedSyncState.revision = Number(res.revision || appState.sharedSyncState.revision || 0);
+      adaptivePollDelayMs = Math.min(POLL_MAX_MS, adaptivePollDelayMs + POLL_STEP_MS);
       if (isInitialOrManual === 'manual') {
         showToast('Data sudah sinkron dengan server', 'ok');
       }
       return;
     }
 
+    adaptivePollDelayMs = POLL_BASE_MS;
+
     var targetCloudLabel = appState.sharedSyncState.storageMode === 'firestore'
       ? 'Firebase'
       : (appState.sharedSyncState.storageMode === 'postgres' ? 'Neon PostgreSQL' : 'server');
+
+    if (res.mode === 'delta' && res.delta) {
+      var hasDeltaKeys = Object.keys(res.delta).length > 0;
+      if (!hasDeltaKeys) {
+        appState.sharedSyncState.revision = Number(res.revision || appState.sharedSyncState.revision || 0);
+        saveSyncPersistence(false);
+        if (isInitialOrManual === 'manual') {
+          showToast('Data sudah sinkron dengan ' + targetCloudLabel, 'ok');
+        }
+        return;
+      }
+      applySharedStateLocally(res);
+      appState.sharedSyncState.lastSyncedSnapshot = appState.sharedSyncState.snapshot;
+      triggerRenderOrDefer();
+      refreshRealtimeSubscription();
+      if (isInitialOrManual === 'manual') {
+        showToast('Pembaruan terbaru dimuat dari ' + targetCloudLabel, 'ok');
+      } else if (isInitialOrManual !== true) {
+        showToast('Data terbaru disinkronkan dari ' + targetCloudLabel, 'info');
+      }
+      return;
+    }
+
     var hasRemoteWarehouses = Array.isArray(res.warehousesMeta) && res.warehousesMeta.length > 0;
     if (!hasRemoteWarehouses) {
       var localSnap = buildSharedSnapshotFromLocal();
@@ -672,6 +762,7 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
 export function scheduleSharedSyncPush() {
   appState.sharedSyncState.dirty = true;
   appState.sharedSyncState.pending = true;
+  adaptivePollDelayMs = POLL_BASE_MS;
   saveSyncPersistence(false);
   if (!appState.appAuthStatusCache.authenticated) return;
   if (appState.sharedSyncState.retryTimer) {
@@ -682,22 +773,48 @@ export function scheduleSharedSyncPush() {
   appState.sharedSyncState.pushTimer = setTimeout(function () {
     appState.sharedSyncState.pushTimer = null;
     void pushSharedWarehouseState();
-  }, 350);
+  }, 1000);
+}
+
+export function flushSharedSyncPush() {
+  if (!appState.appAuthStatusCache.authenticated || !appState.sharedSyncState.pending) return;
+  if (appState.sharedSyncState.pushTimer) {
+    clearTimeout(appState.sharedSyncState.pushTimer);
+    appState.sharedSyncState.pushTimer = null;
+  }
+  if (!appState.sharedSyncState.inFlight) {
+    void pushSharedWarehouseState();
+  }
+}
+
+function scheduleNextPoll() {
+  if (appState.sharedSyncState.pollTimer) {
+    clearTimeout(appState.sharedSyncState.pollTimer);
+    appState.sharedSyncState.pollTimer = null;
+  }
+  appState.sharedSyncState.pollTimer = setTimeout(async function () {
+    appState.sharedSyncState.pollTimer = null;
+    if (!appState.appAuthStatusCache.authenticated) return;
+    if (!document.hidden) {
+      if (appState.sharedSyncState.pending) {
+        if (!appState.sharedSyncState.inFlight && !appState.sharedSyncState.pushTimer && !appState.sharedSyncState.retryTimer) {
+          await pushSharedWarehouseState();
+        }
+      } else if (appState.sharedSyncState.storageMode !== 'firestore') {
+        await pullSharedWarehouseState(false);
+      }
+    }
+    if (appState.appAuthStatusCache.authenticated) {
+      scheduleNextPoll();
+    }
+  }, adaptivePollDelayMs) as unknown as ReturnType<typeof setInterval>;
 }
 
 export function startSharedSyncLoop() {
   stopSharedSyncLoop(false);
+  adaptivePollDelayMs = POLL_BASE_MS;
   updateSyncButtonUI();
-  appState.sharedSyncState.pollTimer = setInterval(function () {
-    if (document.hidden || !appState.appAuthStatusCache.authenticated) return;
-    if (appState.sharedSyncState.pending) {
-      if (!appState.sharedSyncState.inFlight && !appState.sharedSyncState.pushTimer && !appState.sharedSyncState.retryTimer) {
-        void pushSharedWarehouseState();
-      }
-    } else if (appState.sharedSyncState.storageMode !== 'firestore') {
-      void pullSharedWarehouseState(false);
-    }
-  }, 15000);
+  scheduleNextPoll();
   if (appState.sharedSyncState.pending && appState.sharedSyncState.initialCloudLoaded) {
     void pushSharedWarehouseState();
   } else {
@@ -710,7 +827,7 @@ export function stopSharedSyncLoop(resetState?: boolean) {
     window.__sgpCloud.warehouse.stopRealtime();
   }
   if (appState.sharedSyncState.pollTimer) {
-    clearInterval(appState.sharedSyncState.pollTimer);
+    clearTimeout(appState.sharedSyncState.pollTimer);
     appState.sharedSyncState.pollTimer = null;
   }
   if (appState.sharedSyncState.pushTimer) {
@@ -731,6 +848,7 @@ export function stopSharedSyncLoop(resetState?: boolean) {
     appState.sharedSyncState.retryDelayMs = 2000;
     appState.sharedSyncState.offlineNotified = false;
     appState.sharedSyncState.initialCloudLoaded = false;
+    appState.sharedSyncState.auditLogsMeta = undefined;
     safeDel(SYNC_META_KEY);
     safeDel(SYNC_BASE_KEY);
     updateSyncButtonUI();

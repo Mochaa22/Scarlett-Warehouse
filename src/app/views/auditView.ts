@@ -12,6 +12,22 @@ import { confirmDialog, openCopyTSV, showToast } from '../ui/feedback.ts';
 import { byId } from '../utils/dom.ts';
 import { esc, fmtNum, normBarcode, normLoc, normSku } from '../utils/format.ts';
 
+interface CachedAuditPage {
+  totalAll: number;
+  totalFiltered: number;
+  todayCount: number;
+  deleteCount: number;
+  modules: string[];
+  actions: string[];
+  actors: string[];
+  items: AuditLogEntry[];
+  hasMore: boolean;
+  offsetLoaded: number;
+}
+
+const serverAuditPageCache = new Map<string, CachedAuditPage>();
+const AUDIT_PAGE_SIZE = 150;
+
 function actionBadgeClass(action: string): string {
   const a = String(action || '').toUpperCase();
   if (a.includes('DELETE')) return 'badge-err';
@@ -268,20 +284,61 @@ function restoreSoftDeletedEntry(d: any, entry: AuditLogEntry): boolean {
 
 export function renderAuditTrail(root: HTMLElement, d: any, _an: any): void {
   const f = appState.auditFilter;
-  const allLogs: AuditLogEntry[] = trimAuditLogs(Array.isArray(d.auditLogs) ? d.auditLogs : []);
-  const whName = getWhMeta(appState.W.cur).nama;
+  const wid = appState.W.cur;
+  const rev = Number(appState.sharedSyncState.revision || 0);
+  const localLogs: AuditLogEntry[] = trimAuditLogs(Array.isArray(d.auditLogs) ? d.auditLogs : []);
+  const whName = getWhMeta(wid).nama;
   const todayWib = formatWibDate(Date.now());
+  const serverTotalMeta = appState.sharedSyncState.auditLogsMeta?.[wid]?.total || 0;
+  const canUseServerPagination =
+    appState.sharedSyncState.storageMode !== 'firestore' &&
+    Boolean(window.__sgpCloud?.warehouse?.getAuditLogs) &&
+    rev > 0;
 
-  const modules = Array.from(new Set(allLogs.map((l) => String(l.module || '').trim()).filter(Boolean))).sort();
-  const actions = Array.from(new Set(allLogs.map((l) => String(l.action || '').trim()).filter(Boolean))).sort();
-  const actors = Array.from(new Set(allLogs.map((l) => String(l.actor || '').trim()).filter(Boolean))).sort();
+  const filterKey = `${wid}:${rev}:${f.module}|${f.action}|${f.actor}|${f.from}|${f.to}|${f.q}`;
+  let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeFetchKey = '';
 
-  const todayCount = allLogs.filter((l) => String(l.timestamp_wib || '').startsWith(todayWib)).length;
-  const deleteCount = allLogs.filter((l) => l.action === 'SOFT_DELETE' || l.action === 'DELETE').length;
+  function buildFilterKey(): string {
+    return `${wid}:${rev}:${f.module}|${f.action}|${f.actor}|${f.from}|${f.to}|${f.q}`;
+  }
+
+  function mergeWithPendingLocalLogs(serverItems: AuditLogEntry[]): AuditLogEntry[] {
+    if (!appState.sharedSyncState.pending || localLogs.length === 0) return serverItems;
+    const seen = new Set(serverItems.map((x) => x.id));
+    const extras = localLogs.filter((x) => x && x.id && !seen.has(x.id));
+    return extras.concat(serverItems);
+  }
+
+  const initialCached = serverAuditPageCache.get(filterKey);
+  const displayLogs = initialCached ? mergeWithPendingLocalLogs(initialCached.items) : localLogs;
+
+  const modules = initialCached?.modules?.length
+    ? initialCached.modules
+    : Array.from(new Set(displayLogs.map((l) => String(l.module || '').trim()).filter(Boolean))).sort();
+  const actions = initialCached?.actions?.length
+    ? initialCached.actions
+    : Array.from(new Set(displayLogs.map((l) => String(l.action || '').trim()).filter(Boolean))).sort();
+  const actors = initialCached?.actors?.length
+    ? initialCached.actors
+    : Array.from(new Set(displayLogs.map((l) => String(l.actor || '').trim()).filter(Boolean))).sort();
+
+  const kpiTotalCount = initialCached ? initialCached.totalAll : Math.max(localLogs.length, serverTotalMeta);
+  const kpiTodayCount = initialCached
+    ? initialCached.todayCount
+    : localLogs.filter((l) => String(l.timestamp_wib || '').startsWith(todayWib)).length;
+  const kpiDeleteCount = initialCached
+    ? initialCached.deleteCount
+    : localLogs.filter((l) => l.action === 'SOFT_DELETE' || l.action === 'DELETE').length;
 
   function getFilteredLogs(): AuditLogEntry[] {
+    const key = buildFilterKey();
+    const cached = serverAuditPageCache.get(key);
+    if (cached && canUseServerPagination) {
+      return mergeWithPendingLocalLogs(cached.items);
+    }
     const q = String(f.q || '').trim().toLowerCase();
-    return allLogs.filter((l) => {
+    return localLogs.filter((l) => {
       if (f.module && f.module !== 'all' && l.module !== f.module) return false;
       if (f.action && f.action !== 'all' && l.action !== f.action) return false;
       if (f.actor && l.actor !== f.actor) return false;
@@ -323,22 +380,22 @@ export function renderAuditTrail(root: HTMLElement, d: any, _an: any): void {
     <div class="kpi-grid" style="margin-bottom:14px">
       <div class="kpi-card">
         <div class="kpi-lbl">Total Log Tersimpan</div>
-        <div class="kpi-val">${fmtNum(allLogs.length)}</div>
+        <div class="kpi-val" id="audit-kpi-total">${fmtNum(kpiTotalCount)}</div>
         <div class="kpi-sub">Maks. 1.500 log terbaru per gudang</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-lbl">Aktivitas Hari Ini (WIB)</div>
-        <div class="kpi-val">${fmtNum(todayCount)}</div>
+        <div class="kpi-val" id="audit-kpi-today">${fmtNum(kpiTodayCount)}</div>
         <div class="kpi-sub">${esc(todayWib)}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-lbl">Riwayat Hapus (Soft Delete)</div>
-        <div class="kpi-val">${fmtNum(deleteCount)}</div>
+        <div class="kpi-val" id="audit-kpi-delete">${fmtNum(kpiDeleteCount)}</div>
         <div class="kpi-sub">Dapat diaudit &amp; dipulihkan</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-lbl">User / Pelaku Tercatat</div>
-        <div class="kpi-val">${fmtNum(actors.length)}</div>
+        <div class="kpi-val" id="audit-kpi-actors">${fmtNum(actors.length)}</div>
         <div class="kpi-sub">Otomatis dari akun aktif</div>
       </div>
     </div>
@@ -372,10 +429,93 @@ export function renderAuditTrail(root: HTMLElement, d: any, _an: any): void {
     </div>
   `;
 
+  function updateKpisAndSelects(cached: CachedAuditPage): void {
+    const kTotal = byId('audit-kpi-total');
+    const kToday = byId('audit-kpi-today');
+    const kDel = byId('audit-kpi-delete');
+    const kAct = byId('audit-kpi-actors');
+    if (kTotal) kTotal.textContent = fmtNum(cached.totalAll);
+    if (kToday) kToday.textContent = fmtNum(cached.todayCount);
+    if (kDel) kDel.textContent = fmtNum(cached.deleteCount);
+    if (kAct) kAct.textContent = fmtNum(cached.actors.length);
+
+    const syncSelect = (id: string, defaultLabel: string, defaultVal: string, vals: string[], curVal: string) => {
+      const sel = byId(id) as HTMLSelectElement | null;
+      if (!sel) return;
+      sel.innerHTML =
+        `<option value="${esc(defaultVal)}">${esc(defaultLabel)}</option>` +
+        vals.map((v) => `<option value="${esc(v)}"${curVal === v ? ' selected' : ''}>${esc(v)}</option>`).join('');
+    };
+    syncSelect('audit-mod', 'Semua Modul', 'all', cached.modules, f.module);
+    syncSelect('audit-act', 'Semua Aksi', 'all', cached.actions, f.action);
+    syncSelect('audit-actor', 'Semua Pelaku', '', cached.actors, f.actor);
+  }
+
+  async function fetchServerAuditPage(appendNextPage = false): Promise<void> {
+    if (!canUseServerPagination) return;
+    const key = buildFilterKey();
+    const existing = serverAuditPageCache.get(key);
+    const offset = appendNextPage && existing ? existing.offsetLoaded : 0;
+    if (!appendNextPage && existing) {
+      updateKpisAndSelects(existing);
+      paintTable();
+      return;
+    }
+    const reqTag = `${key}:${offset}`;
+    if (activeFetchKey === reqTag) return;
+    activeFetchKey = reqTag;
+
+    try {
+      const res = await window.__sgpCloud.warehouse.getAuditLogs(
+        {
+          warehouseId: wid,
+          offset,
+          limit: AUDIT_PAGE_SIZE,
+          module: f.module,
+          action: f.action,
+          actor: f.actor,
+          from: f.from,
+          to: f.to,
+          q: f.q,
+        },
+        appState.appAuthToken || null
+      );
+      if (activeFetchKey === reqTag) activeFetchKey = '';
+      if (!res || !res.ok || appState.currentTab !== 'audit' || buildFilterKey() !== key) return;
+      const incomingItems = (Array.isArray(res.items) ? res.items : []) as AuditLogEntry[];
+      const mergedItems = appendNextPage && existing ? existing.items.concat(incomingItems) : incomingItems;
+      const nextEntry: CachedAuditPage = {
+        totalAll: Number(res.totalAll || mergedItems.length),
+        totalFiltered: Number(res.totalFiltered || mergedItems.length),
+        todayCount: Number(res.todayCount || 0),
+        deleteCount: Number(res.deleteCount || 0),
+        modules: Array.isArray(res.modules) ? res.modules : [],
+        actions: Array.isArray(res.actions) ? res.actions : [],
+        actors: Array.isArray(res.actors) ? res.actors : [],
+        items: mergedItems,
+        hasMore: Boolean(res.hasMore),
+        offsetLoaded: offset + incomingItems.length,
+      };
+      if (serverAuditPageCache.size > 20) {
+        const firstKey = serverAuditPageCache.keys().next().value;
+        if (firstKey !== undefined) serverAuditPageCache.delete(firstKey);
+      }
+      serverAuditPageCache.set(key, nextEntry);
+      updateKpisAndSelects(nextEntry);
+      paintTable();
+    } catch {
+      if (activeFetchKey === reqTag) activeFetchKey = '';
+    }
+  }
+
   function paintTable(): void {
+    const key = buildFilterKey();
+    const cached = canUseServerPagination ? serverAuditPageCache.get(key) : undefined;
     const filtered = getFilteredLogs();
+    const totalBase = cached ? cached.totalAll : Math.max(localLogs.length, serverTotalMeta);
+    const totalMatch = cached ? cached.totalFiltered : filtered.length;
     const lbl = byId('audit-count-label');
-    if (lbl) lbl.textContent = `Menampilkan ${fmtNum(filtered.length)} dari ${fmtNum(allLogs.length)} aktivitas`;
+    if (lbl) lbl.textContent = `Menampilkan ${fmtNum(filtered.length)} dari ${fmtNum(totalMatch)} aktivitas (total tersimpan: ${fmtNum(totalBase)})`;
 
     const wrap = byId('audit-table-wrap');
     if (!wrap) return;
@@ -385,7 +525,8 @@ export function renderAuditTrail(root: HTMLElement, d: any, _an: any): void {
       return;
     }
 
-    const shown = filtered.slice(0, 300);
+    const shown = cached ? filtered : filtered.slice(0, 300);
+    const hasMoreServer = Boolean(cached && cached.hasMore);
     wrap.innerHTML =
       '<div class="table-wrap"><table><thead><tr>' +
       '<th>Waktu (WIB)</th><th>Modul</th><th>Aksi</th><th>Entitas / Item</th><th>Ringkasan Perubahan</th><th>User (Pelaku)</th><th class="right">Aksi</th>' +
@@ -416,9 +557,22 @@ export function renderAuditTrail(root: HTMLElement, d: any, _an: any): void {
         })
         .join('') +
       '</tbody></table></div>' +
-      (filtered.length > 300
+      (hasMoreServer
+        ? `<div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;gap:10px;flex-wrap:wrap">` +
+          `<span class="muted" style="font-size:12px">Menampilkan ${fmtNum(shown.length)} dari ${fmtNum(totalMatch)} aktivitas.</span>` +
+          `<button type="button" class="btn btn-sm" id="audit-load-more">Muat ${Math.min(AUDIT_PAGE_SIZE, totalMatch - shown.length)} Log Lebih Lama</button></div>`
+        : !cached && filtered.length > 300
         ? `<p class="muted" style="margin:8px 0 0;font-size:12px">Menampilkan 300 log terbaru dari ${fmtNum(filtered.length)} hasil. Gunakan filter untuk mempersempit pencarian.</p>`
         : '');
+
+    const loadMoreBtn = byId('audit-load-more');
+    if (loadMoreBtn) {
+      loadMoreBtn.addEventListener('click', () => {
+        loadMoreBtn.setAttribute('disabled', 'disabled');
+        loadMoreBtn.textContent = 'Memuat…';
+        void fetchServerAuditPage(true);
+      });
+    }
 
     wrap.querySelectorAll('[data-audit-detail]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -454,26 +608,37 @@ export function renderAuditTrail(root: HTMLElement, d: any, _an: any): void {
   byId('audit-q')?.addEventListener('input', (e) => {
     f.q = (e.target as HTMLInputElement).value;
     paintTable();
+    if (canUseServerPagination) {
+      if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = setTimeout(() => {
+        void fetchServerAuditPage(false);
+      }, 250);
+    }
   });
   byId('audit-mod')?.addEventListener('change', (e) => {
     f.module = (e.target as HTMLSelectElement).value;
     paintTable();
+    if (canUseServerPagination) void fetchServerAuditPage(false);
   });
   byId('audit-act')?.addEventListener('change', (e) => {
     f.action = (e.target as HTMLSelectElement).value;
     paintTable();
+    if (canUseServerPagination) void fetchServerAuditPage(false);
   });
   byId('audit-actor')?.addEventListener('change', (e) => {
     f.actor = (e.target as HTMLSelectElement).value;
     paintTable();
+    if (canUseServerPagination) void fetchServerAuditPage(false);
   });
   byId('audit-from')?.addEventListener('change', (e) => {
     f.from = (e.target as HTMLInputElement).value;
     paintTable();
+    if (canUseServerPagination) void fetchServerAuditPage(false);
   });
   byId('audit-to')?.addEventListener('change', (e) => {
     f.to = (e.target as HTMLInputElement).value;
     paintTable();
+    if (canUseServerPagination) void fetchServerAuditPage(false);
   });
 
   byId('audit-reset-filter')?.addEventListener('click', () => {
@@ -501,4 +666,7 @@ export function renderAuditTrail(root: HTMLElement, d: any, _an: any): void {
   });
 
   paintTable();
+  if (canUseServerPagination && (serverTotalMeta > localLogs.length || f.module !== 'all' || f.action !== 'all' || f.actor || f.from || f.to || f.q)) {
+    void fetchServerAuditPage(false);
+  }
 }

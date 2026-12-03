@@ -13,7 +13,9 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -271,20 +273,32 @@ function rememberDocMeta(path: string, data: DocumentData): void {
 
 async function queryTenantDocs(
   colRef: CollectionReference<DocumentData>,
-  pathLabel: string
+  pathLabel: string,
+  maxDocs?: number
 ): Promise<QueryDocumentSnapshot<DocumentData>[]> {
   const user = currentUserOrThrow();
   const emailLower = normalizeEmail(user.email);
   try {
     if (isBootstrappedSuperAdminEmail(emailLower)) {
-      const snap = await getDocs(colRef);
+      const snap = maxDocs
+        ? await getDocs(query(colRef, orderBy('timestamp_ms', 'desc'), limit(maxDocs))).catch(() =>
+            getDocs(query(colRef, limit(maxDocs)))
+          )
+        : await getDocs(colRef);
       snap.docs.forEach((d) => rememberDocMeta(d.ref.path, d.data()));
       return snap.docs;
     }
 
-    const byOwnerP = getDocs(query(colRef, where('ownerId', '==', user.uid)));
+    const byOwnerQ = maxDocs
+      ? query(colRef, where('ownerId', '==', user.uid), limit(maxDocs))
+      : query(colRef, where('ownerId', '==', user.uid));
+    const byOwnerP = getDocs(byOwnerQ);
     const byMemberP = emailLower
-      ? getDocs(query(colRef, where('memberEmails', 'array-contains', emailLower)))
+      ? getDocs(
+          maxDocs
+            ? query(colRef, where('memberEmails', 'array-contains', emailLower), limit(maxDocs))
+            : query(colRef, where('memberEmails', 'array-contains', emailLower))
+        )
       : Promise.resolve(null);
 
     const [byOwner, byMember] = await Promise.all([byOwnerP, byMemberP]);
@@ -825,7 +839,7 @@ export async function pullAllWarehousesFromFirestore(): Promise<CloudWarehouseSn
         queryTenantDocs(collection(db, 'warehouses', wid, 'defects'), `warehouses/${wid}/defects`),
         queryTenantDocs(collection(db, 'warehouses', wid, 'cycleCounts'), `warehouses/${wid}/cycleCounts`),
         queryTenantDocs(collection(db, 'warehouses', wid, 'inboundRegister'), `warehouses/${wid}/inboundRegister`),
-        queryTenantDocs(collection(db, 'warehouses', wid, 'auditLogs'), `warehouses/${wid}/auditLogs`).catch(() => []),
+        queryTenantDocs(collection(db, 'warehouses', wid, 'auditLogs'), `warehouses/${wid}/auditLogs`, 200).catch(() => []),
       ]);
 
       catalogDocs.forEach((docSnap) => {
@@ -1932,7 +1946,7 @@ export function subscribeFirestoreRealtime(
           notifyTimer = setTimeout(() => {
             notifyTimer = null;
             onRemoteUpdate();
-          }, 250);
+          }, 600);
         },
         (err) => {
           handleFirestoreError(err, OperationType.GET, pathLabel);
@@ -1951,7 +1965,6 @@ export function subscribeFirestoreRealtime(
     attachCol(collection(db, 'warehouses', cleanId, 'defects'), `warehouses/${cleanId}/defects`);
     attachCol(collection(db, 'warehouses', cleanId, 'cycleCounts'), `warehouses/${cleanId}/cycleCounts`);
     attachCol(collection(db, 'warehouses', cleanId, 'inboundRegister'), `warehouses/${cleanId}/inboundRegister`);
-    attachCol(collection(db, 'warehouses', cleanId, 'auditLogs'), `warehouses/${cleanId}/auditLogs`);
   });
 
   if (initialFiredCount === 0) return;
