@@ -4,11 +4,13 @@ import {
   curData,
   defaultWhData,
   getWhMeta,
+  hydrateWarehouseIfNeeded,
   loadRegistry,
   pullSharedWarehouseState,
   saveRegistry,
   whPrefix,
 } from './core/warehouseRegistry.ts';
+import { registerUiCacheClearer } from '../cloudBridge.ts';
 import { closeCameraScanner } from './services/scannerService.ts';
 import {
   ACTIVE_TAB_KEY,
@@ -100,6 +102,13 @@ const LAZY_VIEW_LOADERS: Record<string, () => Promise<ViewRenderer>> = {
 let cachedAnalysisKey = '';
 let cachedAnalysisValue: any = null;
 let activeRenderSeq = 0;
+
+export function clearMemoizedAnalysis(): void {
+  cachedAnalysisKey = '';
+  cachedAnalysisValue = null;
+}
+
+registerUiCacheClearer(clearMemoizedAnalysis);
 
 function getMemoizedAnalysis(d: any) {
   const wid = appState.W?.cur || '';
@@ -216,6 +225,7 @@ function bindGlobalControls(): void {
       appState.lastRapidKeluarId = '';
       saveRegistry();
       showToast('Beralih ke ' + getWhMeta(appState.W.cur).nama);
+      void hydrateWarehouseIfNeeded(val);
     }
     renderApp();
   });

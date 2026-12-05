@@ -1,12 +1,13 @@
 import { filterActiveRecords } from '../core/auditTimestamp.ts';
 import { computeStockForMode, computeWarehouseAnalysis, findMasterByBarcode, findMasterBySku } from '../core/stockEngine.ts';
-import { readWarehouseData } from '../core/warehouseRegistry.ts';
+import { isWarehouseHydrated, readWarehouseData } from '../core/warehouseRegistry.ts';
 import { openCameraScanner } from '../services/scannerService.ts';
 import { appState, renderApp } from '../state/store.ts';
 import { iconSvg, openCopyTSV, openSkuDetailModal, openSkuLocationBreakdownModal, pageHeaderHtml } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
 import { addDaysISO, buildMasterLookups, esc, fmtNum, inferProductCategory, normBarcode, normLoc, normSku, todayISO } from '../utils/format.ts';
 import { byId, debounceFn, targetEl } from '../utils/dom.ts';
+import { registerUiCacheClearer } from '../../cloudBridge.ts';
 
 async function triggerLazyExcelExport(): Promise<void> {
   const { exportAllDatabaseExcel } = await import('../services/xlsxService.ts');
@@ -62,6 +63,14 @@ const ALL_STOCK_SKU_SELECTIVE_FIELDS = [
 const stokActiveClientCache = new Map<string, any>();
 const allStockSkuClientCache = new Map<string, any>();
 const matrixClientCache = new Map<string, any>();
+
+export function clearInventoryViewCaches(): void {
+  stokActiveClientCache.clear();
+  allStockSkuClientCache.clear();
+  matrixClientCache.clear();
+}
+
+registerUiCacheClearer(clearInventoryViewCaches);
 
 function setBoundedCache(map: Map<string, any>, key: string, value: any, max = 40): void {
   if (map.size >= max) {
@@ -740,7 +749,7 @@ export function renderStok(root, d, an) {
 
       byId('stok-export-xlsx-btn')?.addEventListener('click', function () { void triggerLazyExcelExport(); });
       bindSkuPaginationEvents();
-      if (useServerSku && !cachedServerSku) {
+      if (useServerSku && !cachedServerSku && !isWarehouseHydrated(widSku)) {
         void fetchServerSkuPage();
       }
       return;
@@ -748,7 +757,7 @@ export function renderStok(root, d, an) {
 
     // === TAB DEFAULT: STOK PER LOKASI ===
     var widLok = appState.W.cur || 'gp1';
-    var useServerLok = canUseServerStockEndpoints();
+    var useServerLok = canUseServerStockEndpoints() && !isWarehouseHydrated(widLok);
     var lokQueryKey = function () {
       return [
         widLok,
@@ -1054,7 +1063,7 @@ export function renderStok(root, d, an) {
 
     byId('stok-export-xlsx-btn')?.addEventListener('click', function () { void triggerLazyExcelExport(); });
     bindStokPaginationEvents();
-    if (useServerLok && !cachedServerLok) {
+    if (useServerLok && !cachedServerLok && !isWarehouseHydrated(widLok)) {
       void fetchServerStokPage();
     }
   } catch (err: any) {
@@ -1067,7 +1076,10 @@ export function renderStok(root, d, an) {
 
 // === HALAMAN 8: SEMUA GUDANG ===
 export function renderSemuaGudang(root) {
-  var useServerMatrix = canUseServerStockEndpoints();
+  var allWhHydrated = !appState.sharedSyncState.partialWarehouses || (appState.W.list || []).every(function (w) {
+    return isWarehouseHydrated(w.id);
+  });
+  var useServerMatrix = canUseServerStockEndpoints() && !allWhHydrated && getEffectiveRole() === 'super_admin';
   var matrixQueryKey = function () {
     return [
       appState.sharedSyncState.revision,

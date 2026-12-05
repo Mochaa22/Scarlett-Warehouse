@@ -67,6 +67,8 @@ export interface SharedSyncState {
   pendingRender: boolean;
   lastEditNoticeAt: number;
   initialCloudLoaded?: boolean;
+  partialWarehouses?: boolean;
+  hydratedWarehouseIds?: string[];
   auditLogsMeta?: Record<string, { total: number; returned: number }>;
 }
 
@@ -75,6 +77,8 @@ export interface AuthStatusCache {
   configured: boolean;
   envManaged: boolean;
   authenticated: boolean;
+  productionEnvReady?: boolean;
+  missingEnvVars?: string[];
 }
 
 export interface PinStatusCache {

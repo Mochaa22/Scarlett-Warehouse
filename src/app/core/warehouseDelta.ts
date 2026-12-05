@@ -161,7 +161,15 @@ function applyCollectionPatch(
         placed.add(k);
       }
     }
-    return newAudit.concat(out).slice(0, 1500);
+    const combined = newAudit.concat(out);
+    const indexed = combined.map((item, idx) => ({ item, idx }));
+    indexed.sort((a, b) => {
+      const am = isPlainObject(a.item) && typeof a.item.timestamp_ms === 'number' ? a.item.timestamp_ms : 0;
+      const bm = isPlainObject(b.item) && typeof b.item.timestamp_ms === 'number' ? b.item.timestamp_ms : 0;
+      if (bm !== am) return bm - am;
+      return a.idx - b.idx;
+    });
+    return indexed.slice(0, 1500).map((x) => x.item);
   }
 
   for (const [k, item] of upsertMap.entries()) {

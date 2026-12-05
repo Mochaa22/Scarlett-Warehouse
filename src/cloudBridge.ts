@@ -41,6 +41,8 @@ export interface SharedWarehouseStateResponse {
   changed: boolean;
   mode?: 'full' | 'delta';
   compact?: boolean;
+  partialWarehouses?: boolean;
+  hydratedWarehouseIds?: string[];
   revision: number;
   updatedAt: number;
   updatedBy: string;
@@ -295,20 +297,35 @@ function generateCycleCountCsvLocally(
   return rows.join('\r\n');
 }
 
-function getPinSessionRoleFromToken(pinToken: string | null | undefined): 'admin' | 'super_admin' | null {
+function getPinSessionRoleFromToken(
+  pinToken: string | null | undefined,
+  expectedEmail?: string | null
+): 'admin' | 'super_admin' | null {
   if (!pinToken || typeof pinToken !== 'string') return null;
   const parts = pinToken.split('.');
   if (parts.length !== 2 || !parts[0]) return null;
   try {
     let b64 = parts[0].replace(/-/g, '+').replace(/_/g, '/');
     while (b64.length % 4) b64 += '=';
-    const obj = JSON.parse(atob(b64)) as { role?: string; exp?: number };
+    const obj = JSON.parse(atob(b64)) as { sub?: string; role?: string; exp?: number };
     if (!obj || typeof obj.exp !== 'number' || Date.now() > obj.exp) return null;
+    if (expectedEmail && obj.sub && String(obj.sub).trim().toLowerCase() !== expectedEmail.trim().toLowerCase()) {
+      return null;
+    }
     if (obj.role === 'admin' || obj.role === 'super_admin') return obj.role;
     return null;
   } catch {
     return null;
   }
+}
+
+function tokenScopeKey(token: string | null | undefined, fallback: string): string {
+  if (!token || typeof token !== 'string') return fallback;
+  const trimmed = token.trim();
+  if (!trimmed) return fallback;
+  const dotIdx = trimmed.lastIndexOf('.');
+  const suffix = dotIdx >= 0 && dotIdx < trimmed.length - 1 ? trimmed.slice(dotIdx + 1) : trimmed.slice(-24);
+  return `${trimmed.length}:${suffix.slice(-24)}`;
 }
 
 interface RequestJsonOptions {
@@ -319,11 +336,28 @@ interface RequestJsonOptions {
 const etagResponseCache = new Map<string, { etag: string; data: unknown }>();
 const inflightGetMap = new Map<string, Promise<unknown>>();
 const shortGetTtlCache = new Map<string, { expiresAt: number; data: unknown }>();
+let pinTokenProvider: (() => string | null) | null = null;
+const uiCacheClearCallbacks = new Set<() => void>();
+
+export function registerUiCacheClearer(fn: () => void): void {
+  uiCacheClearCallbacks.add(fn);
+}
+
+export function clearAllClientCaches(): void {
+  etagResponseCache.clear();
+  shortGetTtlCache.clear();
+  for (const cb of uiCacheClearCallbacks) {
+    try {
+      cb();
+    } catch {
+      // ignore cache clearer errors
+    }
+  }
+}
 
 function clearBridgeCaches(prefix?: string): void {
   if (!prefix) {
-    etagResponseCache.clear();
-    shortGetTtlCache.clear();
+    clearAllClientCaches();
     return;
   }
   for (const k of etagResponseCache.keys()) {
@@ -337,8 +371,9 @@ function clearBridgeCaches(prefix?: string): void {
 async function requestJson<T>(url: string, init?: RequestInit, opts?: RequestJsonOptions): Promise<T> {
   const method = String(init?.method || 'GET').toUpperCase();
   const rawHeaders = (init?.headers || {}) as Record<string, string>;
-  const authScope = rawHeaders['X-App-Auth'] ? rawHeaders['X-App-Auth'].slice(0, 24) : 'cookie';
-  const cacheKey = `${authScope}|${url}`;
+  const authScope = tokenScopeKey(rawHeaders['X-App-Auth'], 'cookie');
+  const pinScope = tokenScopeKey(rawHeaders['X-Pin-Token'], 'nopin');
+  const cacheKey = `${authScope}|${pinScope}|${url}`;
 
   if (method === 'GET' && opts?.dedupKey) {
     const existing = inflightGetMap.get(cacheKey);
@@ -382,12 +417,36 @@ async function requestJson<T>(url: string, init?: RequestInit, opts?: RequestJso
         typeof data.error === 'string' && data.error
           ? data.error
           : `Permintaan server gagal (${res.status})`
-      ) as Error & { status?: number; needsSetup?: boolean; conflict?: boolean; latest?: unknown; storageMode?: string };
+      ) as Error & {
+        status?: number;
+        needsSetup?: boolean;
+        conflict?: boolean;
+        conflictMode?: 'full' | 'delta';
+        revision?: number;
+        updatedAt?: number;
+        updatedBy?: string;
+        warehousesMeta?: WarehouseMetaRecord[];
+        auditLogsMeta?: Record<string, { total: number; returned: number }>;
+        delta?: WarehouseSnapshotDelta;
+        latest?: unknown;
+        storageMode?: string;
+        missingEnvVars?: string[];
+      };
       err.status = res.status;
       if (typeof data.needsSetup === 'boolean') err.needsSetup = data.needsSetup;
       if (typeof data.conflict === 'boolean') err.conflict = data.conflict;
+      if (data.mode === 'full' || data.mode === 'delta') err.conflictMode = data.mode;
+      if (typeof data.revision === 'number') err.revision = data.revision;
+      if (typeof data.updatedAt === 'number') err.updatedAt = data.updatedAt;
+      if (typeof data.updatedBy === 'string') err.updatedBy = data.updatedBy;
+      if (Array.isArray(data.warehousesMeta)) err.warehousesMeta = data.warehousesMeta as WarehouseMetaRecord[];
+      if (data.auditLogsMeta && typeof data.auditLogsMeta === 'object') {
+        err.auditLogsMeta = data.auditLogsMeta as Record<string, { total: number; returned: number }>;
+      }
+      if (data.delta && typeof data.delta === 'object') err.delta = data.delta as WarehouseSnapshotDelta;
       if (data.latest && typeof data.latest === 'object') err.latest = data.latest;
       if (typeof data.storageMode === 'string') err.storageMode = data.storageMode;
+      if (Array.isArray(data.missingEnvVars)) err.missingEnvVars = data.missingEnvVars as string[];
       throw err;
     }
 
@@ -421,8 +480,9 @@ function buildAuthHeaders(authToken?: string | null, pinToken?: string | null): 
   if (authToken) {
     headers['X-App-Auth'] = authToken;
   }
-  if (pinToken) {
-    headers['X-Pin-Token'] = pinToken;
+  const resolvedPin = pinToken !== undefined ? pinToken : pinTokenProvider ? pinTokenProvider() : null;
+  if (resolvedPin) {
+    headers['X-Pin-Token'] = resolvedPin;
   }
   return headers;
 }
@@ -446,6 +506,14 @@ export function initCloudBridge(): void {
       };
     },
 
+    setPinTokenProvider(fn: (() => string | null) | null): void {
+      pinTokenProvider = fn;
+    },
+
+    clearAllCaches(): void {
+      clearAllClientCaches();
+    },
+
     firebaseAuth: {
       signInWithGoogle,
       signOut: signOutFromFirebase,
@@ -464,6 +532,8 @@ export function initCloudBridge(): void {
         token: string | null;
         storageMode: StorageMode;
         hasSessionSecret: boolean;
+        productionEnvReady?: boolean;
+        missingEnvVars?: string[];
       }> {
         type AuthStatusRes = {
           configured: boolean;
@@ -475,8 +545,10 @@ export function initCloudBridge(): void {
           token: string | null;
           storageMode: StorageMode;
           hasSessionSecret: boolean;
+          productionEnvReady?: boolean;
+          missingEnvVars?: string[];
         };
-        const ttlKey = `auth_status|${authToken ? authToken.slice(0, 24) : 'cookie'}`;
+        const ttlKey = `auth_status|${tokenScopeKey(authToken, 'cookie')}`;
         const hit = shortGetTtlCache.get(ttlKey);
         if (hit && Date.now() < hit.expiresAt) {
           return hit.data as AuthStatusRes;
@@ -485,7 +557,7 @@ export function initCloudBridge(): void {
           '/api/auth/status',
           {
             method: 'GET',
-            headers: buildAuthHeaders(authToken),
+            headers: buildAuthHeaders(authToken, null),
           },
           { dedupKey: 'auth_status' }
         );
@@ -671,7 +743,7 @@ export function initCloudBridge(): void {
             sessionValid: boolean;
             sessionRole: 'admin' | 'super_admin' | null;
           };
-          const ttlKey = `pin_status|${authToken ? authToken.slice(0, 24) : 'cookie'}|${pinToken ? pinToken.slice(0, 16) : ''}`;
+          const ttlKey = `pin_status|${tokenScopeKey(authToken, 'cookie')}|${tokenScopeKey(pinToken, '')}`;
           const hit = shortGetTtlCache.get(ttlKey);
           if (hit && Date.now() < hit.expiresAt) {
             return hit.data as PinStatusRes;
@@ -688,7 +760,7 @@ export function initCloudBridge(): void {
           return res;
         }
         const st = await getFirestorePinStatus();
-        const sessionRole = getPinSessionRoleFromToken(pinToken);
+        const sessionRole = getPinSessionRoleFromToken(pinToken, auth.currentUser?.email);
         return {
           configured: st.configured,
           envManaged: false,
@@ -715,7 +787,7 @@ export function initCloudBridge(): void {
             body: JSON.stringify(payload),
           });
         }
-        const sessionRole = getPinSessionRoleFromToken(pinToken);
+        const sessionRole = getPinSessionRoleFromToken(pinToken, auth.currentUser?.email);
         return setupFirestorePins({
           superAdminPin: payload.superAdminPin,
           adminPin: payload.adminPin,
@@ -754,7 +826,8 @@ export function initCloudBridge(): void {
 
       async getState(
         since?: number | null,
-        authToken?: string | null
+        authToken?: string | null,
+        options?: { pinToken?: string | null; warehouseId?: string | null }
       ): Promise<SharedWarehouseStateResponse> {
         if (!auth.currentUser) {
           const sp = new URLSearchParams();
@@ -762,11 +835,14 @@ export function initCloudBridge(): void {
           if (typeof since === 'number' && Number.isFinite(since) && since >= 0) {
             sp.set('since', String(since));
           }
+          if (options?.warehouseId) {
+            sp.set('warehouseId', options.warehouseId);
+          }
           const stateRes = await requestJson<SharedWarehouseStateResponse>(
             `/api/warehouse/state?${sp.toString()}`,
             {
               method: 'GET',
-              headers: buildAuthHeaders(authToken),
+              headers: buildAuthHeaders(authToken, options?.pinToken),
             },
             { useEtag: true, dedupKey: 'warehouse_state' }
           );
@@ -805,7 +881,7 @@ export function initCloudBridge(): void {
         if (params.q) sp.set('q', params.q);
         if (params.fields && params.fields.length > 0) sp.set('fields', params.fields.join(','));
         const url = `/api/warehouse/stock-active?${sp.toString()}`;
-        const ttlKey = `ttl:${authToken ? authToken.slice(0, 24) : 'cookie'}|${url}`;
+        const ttlKey = `ttl:${tokenScopeKey(authToken, 'cookie')}|${url}`;
         const hit = shortGetTtlCache.get(ttlKey);
         if (hit && Date.now() < hit.expiresAt) {
           return hit.data as StockActivePageResponse;
@@ -838,7 +914,7 @@ export function initCloudBridge(): void {
         sp.set('includeLocations', params.includeLocations ? '1' : '0');
         if (params.fields && params.fields.length > 0) sp.set('fields', params.fields.join(','));
         const url = `/api/warehouse/all-stock?${sp.toString()}`;
-        const ttlKey = `ttl:${authToken ? authToken.slice(0, 24) : 'cookie'}|${url}`;
+        const ttlKey = `ttl:${tokenScopeKey(authToken, 'cookie')}|${url}`;
         const hit = shortGetTtlCache.get(ttlKey);
         if (hit && Date.now() < hit.expiresAt) {
           return hit.data as AllStockSkuPageResponse;
@@ -865,7 +941,7 @@ export function initCloudBridge(): void {
         if (typeof params.limit === 'number') sp.set('limit', String(params.limit));
         if (params.q) sp.set('q', params.q);
         const url = `/api/warehouse/all-stock?${sp.toString()}`;
-        const ttlKey = `ttl:${authToken ? authToken.slice(0, 24) : 'cookie'}|${url}`;
+        const ttlKey = `ttl:${tokenScopeKey(authToken, 'cookie')}|${url}`;
         const hit = shortGetTtlCache.get(ttlKey);
         if (hit && Date.now() < hit.expiresAt) {
           return hit.data as AllWarehousesMatrixPageResponse;
@@ -890,7 +966,7 @@ export function initCloudBridge(): void {
         if (params.warehouseId) sp.set('warehouseId', params.warehouseId);
         if (params.include && params.include.length > 0) sp.set('include', params.include.join(','));
         const url = `/api/warehouse/master-meta?${sp.toString()}`;
-        const ttlKey = `ttl:${authToken ? authToken.slice(0, 24) : 'cookie'}|${url}`;
+        const ttlKey = `ttl:${tokenScopeKey(authToken, 'cookie')}|${url}`;
         const hit = shortGetTtlCache.get(ttlKey);
         if (hit && Date.now() < hit.expiresAt) {
           return hit.data as MasterMetaResponse;
@@ -935,11 +1011,13 @@ export function initCloudBridge(): void {
         payload: {
           mode?: 'full' | 'delta';
           baseRevision?: number;
+          forceOverwrite?: boolean;
           warehousesMeta?: WarehouseMetaRecord[];
           warehouses?: Record<string, Record<string, unknown>>;
           delta?: WarehouseSnapshotDelta;
         },
-        authToken?: string | null
+        authToken?: string | null,
+        pinToken?: string | null
       ): Promise<SaveWarehouseStateResult> {
         if (!auth.currentUser) {
           const bodyObj =
@@ -947,11 +1025,13 @@ export function initCloudBridge(): void {
               ? {
                   mode: 'delta',
                   baseRevision: Number(payload.baseRevision || 0),
+                  ...(payload.forceOverwrite ? { forceOverwrite: true } : {}),
                   delta: payload.delta,
                 }
               : {
                   mode: 'full',
                   baseRevision: Number(payload.baseRevision || 0),
+                  ...(payload.forceOverwrite ? { forceOverwrite: true } : {}),
                   warehousesMeta: payload.warehousesMeta || [],
                   warehouses: payload.warehouses || {},
                 };
@@ -959,7 +1039,7 @@ export function initCloudBridge(): void {
             method: 'PUT',
             headers: {
               'Content-Type': 'application/json',
-              ...buildAuthHeaders(authToken),
+              ...buildAuthHeaders(authToken, pinToken),
             },
             body: JSON.stringify(bodyObj),
           });

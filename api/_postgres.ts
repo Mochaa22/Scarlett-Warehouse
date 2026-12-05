@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { Pool, type PoolConfig } from 'pg';
+import { Pool, type PoolClient, type PoolConfig } from 'pg';
 
 interface ParsedPgConfig {
   signature: string;
@@ -70,6 +70,7 @@ function getParsedPgConfig(): ParsedPgConfig | null {
             max: 5,
             idleTimeoutMillis: 10000,
             connectionTimeoutMillis: 10000,
+            query_timeout: 15000,
           },
           fallbackSeed: crypto.createHash('sha256').update(rawUrl, 'utf8').digest('hex'),
         };
@@ -98,6 +99,7 @@ function getParsedPgConfig(): ParsedPgConfig | null {
         max: 5,
         idleTimeoutMillis: 10000,
         connectionTimeoutMillis: 10000,
+        query_timeout: 15000,
       },
       fallbackSeed: crypto
         .createHash('sha256')
@@ -117,6 +119,13 @@ export function getPostgresFallbackSeed(): string {
   return getParsedPgConfig()?.fallbackSeed || '';
 }
 
+function redactPgErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : 'unknown';
+  return raw
+    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, 'postgres://[REDACTED]')
+    .replace(/(password|pwd|secret|token)\s*=\s*[^\s;,&'"]+/gi, '$1=[REDACTED]');
+}
+
 function getPool(): Pool | null {
   const cfg = getParsedPgConfig();
   if (!cfg) return null;
@@ -127,7 +136,7 @@ function getPool(): Pool | null {
     }
     const pool = new Pool(cfg.poolConfig);
     pool.on('error', (err) => {
-      console.error('PostgreSQL pool error:', err instanceof Error ? err.message : 'unknown');
+      console.error('PostgreSQL pool error:', redactPgErrorMessage(err));
     });
     globalThis._sgpPgPool = pool;
     globalThis._sgpPgPoolSig = cfg.signature;
@@ -173,7 +182,7 @@ export async function pgGetJson<T>(key: string): Promise<{ hit: boolean; value: 
     }
     return { hit: true, value: (raw ?? null) as T | null };
   } catch (err) {
-    console.error('PostgreSQL read error:', err instanceof Error ? err.message : 'unknown');
+    console.error('PostgreSQL read error:', redactPgErrorMessage(err));
     return { hit: false, value: null };
   }
 }
@@ -213,7 +222,7 @@ export async function pgGetWarehouseMeta(key: string): Promise<{
       updatedBy: String(row.updated_by || ''),
     };
   } catch (err) {
-    console.error('PostgreSQL meta read error:', err instanceof Error ? err.message : 'unknown');
+    console.error('PostgreSQL meta read error:', redactPgErrorMessage(err));
     return { hit: false, exists: false, revision: 0, updatedAt: 0, updatedBy: '' };
   }
 }
@@ -232,7 +241,7 @@ export async function pgSetJson(key: string, value: unknown): Promise<boolean> {
     );
     return true;
   } catch (err) {
-    console.error('PostgreSQL write error:', err instanceof Error ? err.message : 'unknown');
+    console.error('PostgreSQL write error:', redactPgErrorMessage(err));
     return false;
   }
 }
@@ -251,7 +260,7 @@ export async function pgSetNxJson(key: string, value: unknown): Promise<boolean>
     );
     return res.rows.length > 0;
   } catch (err) {
-    console.error('PostgreSQL write-if-absent error:', err instanceof Error ? err.message : 'unknown');
+    console.error('PostgreSQL write-if-absent error:', redactPgErrorMessage(err));
     return false;
   }
 }
@@ -279,8 +288,153 @@ export async function pgCasWarehouseState<T>(
     }
     return { ok: false, conflict: true };
   } catch (err) {
-    console.error('PostgreSQL CAS write error:', err instanceof Error ? err.message : 'unknown');
+    console.error('PostgreSQL CAS write error:', redactPgErrorMessage(err));
     return { ok: false, conflict: false };
   }
 }
+
+function parseJsonColumn<T>(raw: unknown): T | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return null;
+    }
+  }
+  return raw as T;
+}
+
+export interface PgCasDeltaDecision<TState, TDeltaEntry> {
+  conflict?: boolean;
+  noop?: boolean;
+  nextState?: TState;
+  deltaEntry?: TDeltaEntry;
+  maxDeltaEntries?: number;
+}
+
+export interface PgCasDeltaOutcome<TState> {
+  ok: boolean;
+  conflict: boolean;
+  noop?: boolean;
+  latestState: TState | null;
+  nextState?: TState;
+}
+
+export async function pgCasWarehouseStateWithDelta<
+  TState extends { revision: number },
+  TDeltaEntry extends { revision: number }
+>(
+  stateKey: string,
+  deltasKey: string,
+  expectedRevision: number,
+  forceOverwrite: boolean,
+  decideNext: (currentState: TState | null) => PgCasDeltaDecision<TState, TDeltaEntry>
+): Promise<PgCasDeltaOutcome<TState>> {
+  const pool = getPool();
+  if (!pool) return { ok: false, conflict: false, latestState: null };
+  let client: PoolClient;
+  try {
+    await ensureStoreTable(pool);
+    client = await pool.connect();
+  } catch (err) {
+    console.error('PostgreSQL connect error:', redactPgErrorMessage(err));
+    return { ok: false, conflict: false, latestState: null };
+  }
+  let inTx = false;
+  try {
+    await client.query('BEGIN');
+    inTx = true;
+
+    const stateRes = await client.query<{ value: unknown }>(
+      'SELECT value FROM sgp_store WHERE key = $1 FOR UPDATE',
+      [stateKey]
+    );
+    const currentState = stateRes.rows.length
+      ? parseJsonColumn<TState>(stateRes.rows[0].value)
+      : null;
+    const currentRevision =
+      currentState && typeof currentState.revision === 'number' && Number.isFinite(currentState.revision)
+        ? Math.floor(currentState.revision)
+        : 0;
+
+    if (!forceOverwrite && currentRevision > 0 && expectedRevision < currentRevision) {
+      await client.query('ROLLBACK');
+      inTx = false;
+      return { ok: false, conflict: true, latestState: currentState };
+    }
+    if (!forceOverwrite && currentRevision !== expectedRevision) {
+      await client.query('ROLLBACK');
+      inTx = false;
+      return { ok: false, conflict: true, latestState: currentState };
+    }
+
+    const decision = decideNext(currentState);
+    if (decision.conflict) {
+      await client.query('ROLLBACK');
+      inTx = false;
+      return { ok: false, conflict: true, latestState: currentState };
+    }
+    if (decision.noop || !decision.nextState) {
+      await client.query('ROLLBACK');
+      inTx = false;
+      return { ok: true, conflict: false, noop: true, latestState: currentState, nextState: currentState || undefined };
+    }
+
+    const nextState = decision.nextState;
+    await client.query(
+      `INSERT INTO sgp_store (key, value, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (key) DO UPDATE
+       SET value = EXCLUDED.value, updated_at = NOW()`,
+      [stateKey, JSON.stringify(nextState)]
+    );
+
+    if (decision.deltaEntry) {
+      const maxEntries = Math.max(1, decision.maxDeltaEntries || 180);
+      const deltaRes = await client.query<{ value: unknown }>(
+        'SELECT value FROM sgp_store WHERE key = $1 FOR UPDATE',
+        [deltasKey]
+      );
+      const prevRaw = deltaRes.rows.length
+        ? parseJsonColumn<unknown>(deltaRes.rows[0].value)
+        : [];
+      const prevList: TDeltaEntry[] = Array.isArray(prevRaw)
+        ? (prevRaw.filter(
+            (e): e is TDeltaEntry =>
+              Boolean(e) &&
+              typeof e === 'object' &&
+              typeof (e as Partial<TDeltaEntry>).revision === 'number'
+          ) as TDeltaEntry[])
+        : [];
+      const minRev = Math.max(1, decision.deltaEntry.revision - maxEntries + 1);
+      const filtered = prevList.filter(
+        (e) => e.revision >= minRev && e.revision < decision.deltaEntry!.revision
+      );
+      filtered.push(decision.deltaEntry);
+      filtered.sort((a, b) => a.revision - b.revision);
+      const nextDeltas = filtered.slice(-maxEntries);
+      await client.query(
+        `INSERT INTO sgp_store (key, value, updated_at)
+         VALUES ($1, $2::jsonb, NOW())
+         ON CONFLICT (key) DO UPDATE
+         SET value = EXCLUDED.value, updated_at = NOW()`,
+        [deltasKey, JSON.stringify(nextDeltas)]
+      );
+    }
+
+    await client.query('COMMIT');
+    inTx = false;
+    return { ok: true, conflict: false, latestState: nextState, nextState };
+  } catch (err) {
+    if (inTx) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+    console.error('PostgreSQL atomic CAS+delta error:', redactPgErrorMessage(err));
+    return { ok: false, conflict: false, latestState: null };
+  } finally {
+    client.release();
+  }
+}
+
 

@@ -16,7 +16,7 @@ import {
 import {
   getPostgresFallbackSeed,
   hasPostgresConfig,
-  pgCasWarehouseState,
+  pgCasWarehouseStateWithDelta,
   pgGetJson,
   pgGetWarehouseMeta,
   pgSetJson,
@@ -75,6 +75,7 @@ interface SharedWarehouseState {
 }
 
 interface PinSessionPayload {
+  sub: string;
   role: AppRole;
   iat: number;
   exp: number;
@@ -106,6 +107,17 @@ let memoryWarehouseState: SharedWarehouseState | null = null;
 let memoryWarehouseDeltas: DeltaLogEntry[] | null = null;
 const failedAttempts = new Map<string, { count: number; resetAt: number }>();
 
+let warehouseMutationQueue: Promise<unknown> = Promise.resolve();
+
+function runWarehouseMutationSerialized<T>(fn: () => Promise<T>): Promise<T> {
+  const next = warehouseMutationQueue.then(fn, fn);
+  warehouseMutationQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
 const DEFAULT_WAREHOUSE_STATE: SharedWarehouseState = {
   revision: 0,
   updatedAt: 0,
@@ -113,6 +125,15 @@ const DEFAULT_WAREHOUSE_STATE: SharedWarehouseState = {
   warehousesMeta: [],
   warehouses: {},
 };
+
+class AppHttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'AppHttpError';
+    this.status = status;
+  }
+}
 
 function asyncHandler(
   fn: (req: Request, res: Response, next: NextFunction) => Promise<void> | void
@@ -177,6 +198,44 @@ function getStorageMode(): StorageMode {
 function hasStrongSessionSecret(): boolean {
   const configured = String(process.env.PIN_SESSION_SECRET || process.env.SESSION_SECRET || '').trim();
   return configured.length >= 16 || hasPostgresConfig() || Boolean(getKvConfig());
+}
+
+function isStrictProductionMode(): boolean {
+  return process.env.VERCEL_ENV === 'production' || process.env.REQUIRE_PRODUCTION_ENV === '1';
+}
+
+function getMissingProductionEnvVars(options?: {
+  hasStoredAuth?: boolean;
+  hasStoredPins?: boolean;
+  forBootstrap?: boolean;
+}): string[] {
+  if (!isStrictProductionMode()) return [];
+  const missing: string[] = [];
+  const rawSecret = String(process.env.PIN_SESSION_SECRET || process.env.SESSION_SECRET || '').trim();
+  if (rawSecret.length < 16) {
+    missing.push('PIN_SESSION_SECRET');
+  }
+  if (!hasPostgresConfig() && !getKvConfig()) {
+    missing.push('DATABASE_URL');
+  }
+  const forceAllEnv = Boolean(options?.forBootstrap) || process.env.REQUIRE_PRODUCTION_ENV === '1';
+  if (forceAllEnv || !options?.hasStoredAuth) {
+    const email = String(process.env.APP_LOGIN_EMAIL || '').trim();
+    const pw = String(process.env.APP_LOGIN_PASSWORD || '');
+    if (!email.includes('@') && !String(process.env.APP_USERS_JSON || '').trim()) {
+      missing.push('APP_LOGIN_EMAIL');
+    }
+    if (pw.length < 6 && !String(process.env.APP_USERS_JSON || '').trim()) {
+      missing.push('APP_LOGIN_PASSWORD');
+    }
+  }
+  if (forceAllEnv || !options?.hasStoredPins) {
+    const adminPin = String(process.env.ADMIN_BACKUP_PIN || '').trim();
+    const superPin = String(process.env.SUPER_ADMIN_BACKUP_PIN || '').trim();
+    if (adminPin.length < 4) missing.push('ADMIN_BACKUP_PIN');
+    if (superPin.length < 4) missing.push('SUPER_ADMIN_BACKUP_PIN');
+  }
+  return Array.from(new Set(missing));
 }
 
 async function kvGetJson<T>(key: string): Promise<{ hit: boolean; value: T | null }> {
@@ -396,47 +455,49 @@ function getEnvPins(): { adminPin: string; superAdminPin: string } | null {
 async function readStoredPins(): Promise<StoredPinRecord | null> {
   if (hasPostgresConfig()) {
     const pgRes = await pgGetJson<Partial<StoredPinRecord>>('sgp:pin:config');
-    if (pgRes.hit) {
-      const parsed = pgRes.value;
-      if (
-        parsed &&
-        typeof parsed.adminHash === 'string' &&
-        typeof parsed.superAdminHash === 'string' &&
-        parsed.adminHash.includes(':') &&
-        parsed.superAdminHash.includes(':')
-      ) {
-        memoryPinStore = {
-          adminHash: parsed.adminHash,
-          superAdminHash: parsed.superAdminHash,
-          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
-        };
-        return memoryPinStore;
-      }
-      memoryPinStore = null;
-      return null;
+    if (!pgRes.hit) {
+      throw new AppHttpError(503, 'Koneksi ke database PostgreSQL sedang bermasalah. Silakan coba lagi.');
     }
+    const parsed = pgRes.value;
+    if (
+      parsed &&
+      typeof parsed.adminHash === 'string' &&
+      typeof parsed.superAdminHash === 'string' &&
+      parsed.adminHash.includes(':') &&
+      parsed.superAdminHash.includes(':')
+    ) {
+      memoryPinStore = {
+        adminHash: parsed.adminHash,
+        superAdminHash: parsed.superAdminHash,
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      };
+      return memoryPinStore;
+    }
+    memoryPinStore = null;
+    return null;
   }
   if (getKvConfig()) {
     const kvRes = await kvGetJson<Partial<StoredPinRecord>>('sgp:pin:config');
-    if (kvRes.hit) {
-      const parsed = kvRes.value;
-      if (
-        parsed &&
-        typeof parsed.adminHash === 'string' &&
-        typeof parsed.superAdminHash === 'string' &&
-        parsed.adminHash.includes(':') &&
-        parsed.superAdminHash.includes(':')
-      ) {
-        memoryPinStore = {
-          adminHash: parsed.adminHash,
-          superAdminHash: parsed.superAdminHash,
-          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
-        };
-        return memoryPinStore;
-      }
-      memoryPinStore = null;
-      return null;
+    if (!kvRes.hit) {
+      throw new AppHttpError(503, 'Koneksi ke Redis / KV sedang bermasalah. Silakan coba lagi.');
     }
+    const parsed = kvRes.value;
+    if (
+      parsed &&
+      typeof parsed.adminHash === 'string' &&
+      typeof parsed.superAdminHash === 'string' &&
+      parsed.adminHash.includes(':') &&
+      parsed.superAdminHash.includes(':')
+    ) {
+      memoryPinStore = {
+        adminHash: parsed.adminHash,
+        superAdminHash: parsed.superAdminHash,
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      };
+      return memoryPinStore;
+    }
+    memoryPinStore = null;
+    return null;
   }
   if (memoryPinStore) return memoryPinStore;
   const parsed = readJsonFromPaths<Partial<StoredPinRecord>>('pin-config.json', 'sgp-pin-config.json');
@@ -461,13 +522,18 @@ async function writeStoredPins(record: StoredPinRecord): Promise<void> {
   if (hasPostgresConfig()) {
     const ok = await pgSetJson('sgp:pin:config', record);
     if (!ok) {
-      throw new Error('Gagal menyimpan PIN ke database PostgreSQL. Silakan coba lagi.');
+      throw new AppHttpError(503, 'Gagal menyimpan PIN ke database PostgreSQL. Silakan coba lagi.');
     }
-  } else if (getKvConfig()) {
+    memoryPinStore = record;
+    return;
+  }
+  if (getKvConfig()) {
     const ok = await kvSetJson('sgp:pin:config', record);
     if (!ok) {
-      throw new Error('Gagal menyimpan PIN ke Redis / KV. Silakan coba lagi.');
+      throw new AppHttpError(503, 'Gagal menyimpan PIN ke Redis / KV. Silakan coba lagi.');
     }
+    memoryPinStore = record;
+    return;
   }
   memoryPinStore = record;
   writeJsonToPaths('pin-config.json', 'sgp-pin-config.json', record);
@@ -477,15 +543,21 @@ async function writeStoredPinsIfAbsent(record: StoredPinRecord): Promise<boolean
   if (hasPostgresConfig()) {
     const existing = await pgGetJson<Partial<StoredPinRecord>>('sgp:pin:config');
     if (!existing.hit) {
-      throw new Error('Koneksi ke database PostgreSQL sedang bermasalah. Silakan coba lagi.');
+      throw new AppHttpError(503, 'Koneksi ke database PostgreSQL sedang bermasalah. Silakan coba lagi.');
     }
     if (existing.value) return false;
     const claimed = await pgSetNxJson('sgp:pin:config', record);
     if (!claimed) return false;
-  } else if (getKvConfig()) {
+    memoryPinStore = record;
+    return true;
+  }
+  if (getKvConfig()) {
     const claimed = await kvSetNxJson('sgp:pin:config', record);
     if (!claimed) return false;
-  } else if (memoryPinStore || readJsonFromPaths<Partial<StoredPinRecord>>('pin-config.json', 'sgp-pin-config.json')) {
+    memoryPinStore = record;
+    return true;
+  }
+  if (memoryPinStore || readJsonFromPaths<Partial<StoredPinRecord>>('pin-config.json', 'sgp-pin-config.json')) {
     return false;
   }
   memoryPinStore = record;
@@ -529,47 +601,49 @@ function getEnvUsers(): EnvOperatorUser[] {
 async function readStoredAuth(): Promise<StoredAuthRecord | null> {
   if (hasPostgresConfig()) {
     const pgRes = await pgGetJson<Partial<StoredAuthRecord>>('sgp:auth:primary');
-    if (pgRes.hit) {
-      const parsed = pgRes.value;
-      if (
-        parsed &&
-        typeof parsed.email === 'string' &&
-        parsed.email.includes('@') &&
-        typeof parsed.passwordHash === 'string' &&
-        parsed.passwordHash.includes(':')
-      ) {
-        memoryAuthStore = {
-          email: parsed.email.trim().toLowerCase(),
-          passwordHash: parsed.passwordHash,
-          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
-        };
-        return memoryAuthStore;
-      }
-      memoryAuthStore = null;
-      return null;
+    if (!pgRes.hit) {
+      throw new AppHttpError(503, 'Koneksi ke database PostgreSQL sedang bermasalah. Silakan coba lagi.');
     }
+    const parsed = pgRes.value;
+    if (
+      parsed &&
+      typeof parsed.email === 'string' &&
+      parsed.email.includes('@') &&
+      typeof parsed.passwordHash === 'string' &&
+      parsed.passwordHash.includes(':')
+    ) {
+      memoryAuthStore = {
+        email: parsed.email.trim().toLowerCase(),
+        passwordHash: parsed.passwordHash,
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      };
+      return memoryAuthStore;
+    }
+    memoryAuthStore = null;
+    return null;
   }
   if (getKvConfig()) {
     const kvRes = await kvGetJson<Partial<StoredAuthRecord>>('sgp:auth:primary');
-    if (kvRes.hit) {
-      const parsed = kvRes.value;
-      if (
-        parsed &&
-        typeof parsed.email === 'string' &&
-        parsed.email.includes('@') &&
-        typeof parsed.passwordHash === 'string' &&
-        parsed.passwordHash.includes(':')
-      ) {
-        memoryAuthStore = {
-          email: parsed.email.trim().toLowerCase(),
-          passwordHash: parsed.passwordHash,
-          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
-        };
-        return memoryAuthStore;
-      }
-      memoryAuthStore = null;
-      return null;
+    if (!kvRes.hit) {
+      throw new AppHttpError(503, 'Koneksi ke Redis / KV sedang bermasalah. Silakan coba lagi.');
     }
+    const parsed = kvRes.value;
+    if (
+      parsed &&
+      typeof parsed.email === 'string' &&
+      parsed.email.includes('@') &&
+      typeof parsed.passwordHash === 'string' &&
+      parsed.passwordHash.includes(':')
+    ) {
+      memoryAuthStore = {
+        email: parsed.email.trim().toLowerCase(),
+        passwordHash: parsed.passwordHash,
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      };
+      return memoryAuthStore;
+    }
+    memoryAuthStore = null;
+    return null;
   }
   if (memoryAuthStore) return memoryAuthStore;
   const parsed = readJsonFromPaths<Partial<StoredAuthRecord>>('auth-config.json', 'sgp-auth-config.json');
@@ -594,15 +668,21 @@ async function writeStoredAuthIfAbsent(record: StoredAuthRecord): Promise<boolea
   if (hasPostgresConfig()) {
     const existing = await pgGetJson<Partial<StoredAuthRecord>>('sgp:auth:primary');
     if (!existing.hit) {
-      throw new Error('Koneksi ke database PostgreSQL sedang bermasalah. Silakan coba lagi.');
+      throw new AppHttpError(503, 'Koneksi ke database PostgreSQL sedang bermasalah. Silakan coba lagi.');
     }
     if (existing.value) return false;
     const claimed = await pgSetNxJson('sgp:auth:primary', record);
     if (!claimed) return false;
-  } else if (getKvConfig()) {
+    memoryAuthStore = record;
+    return true;
+  }
+  if (getKvConfig()) {
     const claimed = await kvSetNxJson('sgp:auth:primary', record);
     if (!claimed) return false;
-  } else if (memoryAuthStore || readJsonFromPaths<Partial<StoredAuthRecord>>('auth-config.json', 'sgp-auth-config.json')) {
+    memoryAuthStore = record;
+    return true;
+  }
+  if (memoryAuthStore || readJsonFromPaths<Partial<StoredAuthRecord>>('auth-config.json', 'sgp-auth-config.json')) {
     return false;
   }
   memoryAuthStore = record;
@@ -636,19 +716,21 @@ function sanitizeOperatorUsers(raw: unknown): StoredOperatorUser[] {
 async function readOperatorUsers(): Promise<StoredOperatorUser[]> {
   if (hasPostgresConfig()) {
     const pgRes = await pgGetJson<unknown>('sgp:auth:users');
-    if (pgRes.hit) {
-      const cleaned = sanitizeOperatorUsers(pgRes.value);
-      memoryOperatorUsers = cleaned;
-      return cleaned;
+    if (!pgRes.hit) {
+      throw new AppHttpError(503, 'Koneksi ke database PostgreSQL sedang bermasalah. Silakan coba lagi.');
     }
+    const cleaned = sanitizeOperatorUsers(pgRes.value);
+    memoryOperatorUsers = cleaned;
+    return cleaned;
   }
   if (getKvConfig()) {
     const kvRes = await kvGetJson<unknown>('sgp:auth:users');
-    if (kvRes.hit) {
-      const cleaned = sanitizeOperatorUsers(kvRes.value);
-      memoryOperatorUsers = cleaned;
-      return cleaned;
+    if (!kvRes.hit) {
+      throw new AppHttpError(503, 'Koneksi ke Redis / KV sedang bermasalah. Silakan coba lagi.');
     }
+    const cleaned = sanitizeOperatorUsers(kvRes.value);
+    memoryOperatorUsers = cleaned;
+    return cleaned;
   }
   if (memoryOperatorUsers) return memoryOperatorUsers;
   const fromDisk = readJsonFromPaths<unknown>('operator-users.json', 'sgp-operator-users.json');
@@ -661,13 +743,18 @@ async function writeOperatorUsers(users: StoredOperatorUser[]): Promise<void> {
   if (hasPostgresConfig()) {
     const ok = await pgSetJson('sgp:auth:users', users);
     if (!ok) {
-      throw new Error('Gagal menyimpan daftar operator ke database PostgreSQL.');
+      throw new AppHttpError(503, 'Gagal menyimpan daftar operator ke database PostgreSQL.');
     }
-  } else if (getKvConfig()) {
+    memoryOperatorUsers = users;
+    return;
+  }
+  if (getKvConfig()) {
     const ok = await kvSetJson('sgp:auth:users', users);
     if (!ok) {
-      throw new Error('Gagal menyimpan daftar operator ke Redis / KV.');
+      throw new AppHttpError(503, 'Gagal menyimpan daftar operator ke Redis / KV.');
     }
+    memoryOperatorUsers = users;
+    return;
   }
   memoryOperatorUsers = users;
   writeJsonToPaths('operator-users.json', 'sgp-operator-users.json', users);
@@ -710,14 +797,14 @@ function sanitizeWarehouseState(raw: unknown): SharedWarehouseState {
 async function readSharedWarehouseMeta(): Promise<{ revision: number; updatedAt: number; updatedBy: string } | null> {
   if (hasPostgresConfig()) {
     const pgMeta = await pgGetWarehouseMeta('sgp:warehouse:state');
-    if (pgMeta.hit) {
-      return {
-        revision: pgMeta.revision,
-        updatedAt: pgMeta.updatedAt,
-        updatedBy: pgMeta.updatedBy,
-      };
+    if (!pgMeta.hit) {
+      throw new AppHttpError(503, 'Koneksi ke database PostgreSQL sedang bermasalah. Coba beberapa saat lagi.');
     }
-    return null;
+    return {
+      revision: pgMeta.revision,
+      updatedAt: pgMeta.updatedAt,
+      updatedBy: pgMeta.updatedBy,
+    };
   }
   if (memoryWarehouseState && !getKvConfig()) {
     return {
@@ -729,21 +816,23 @@ async function readSharedWarehouseMeta(): Promise<{ revision: number; updatedAt:
   return null;
 }
 
-async function readSharedWarehouseState(): Promise<SharedWarehouseState> {
+async function readSharedWarehouseState(skipMetaCheck = false): Promise<SharedWarehouseState> {
   if (hasPostgresConfig()) {
-    const pgMeta = await pgGetWarehouseMeta('sgp:warehouse:state');
-    if (
-      pgMeta.hit &&
-      pgMeta.exists &&
-      pgMeta.revision > 0 &&
-      memoryWarehouseState &&
-      memoryWarehouseState.revision === pgMeta.revision
-    ) {
-      return memoryWarehouseState;
+    if (!skipMetaCheck) {
+      const pgMeta = await pgGetWarehouseMeta('sgp:warehouse:state');
+      if (
+        pgMeta.hit &&
+        pgMeta.exists &&
+        pgMeta.revision > 0 &&
+        memoryWarehouseState &&
+        memoryWarehouseState.revision === pgMeta.revision
+      ) {
+        return memoryWarehouseState;
+      }
     }
     const pgRes = await pgGetJson<unknown>('sgp:warehouse:state');
     if (!pgRes.hit) {
-      throw new Error('Koneksi ke database PostgreSQL sedang bermasalah. Coba beberapa saat lagi.');
+      throw new AppHttpError(503, 'Koneksi ke database PostgreSQL sedang bermasalah. Coba beberapa saat lagi.');
     }
     const cleaned = sanitizeWarehouseState(pgRes.value);
     memoryWarehouseState = cleaned;
@@ -751,11 +840,12 @@ async function readSharedWarehouseState(): Promise<SharedWarehouseState> {
   }
   if (getKvConfig()) {
     const kvRes = await kvGetJson<unknown>('sgp:warehouse:state');
-    if (kvRes.hit) {
-      const cleaned = sanitizeWarehouseState(kvRes.value);
-      memoryWarehouseState = cleaned;
-      return cleaned;
+    if (!kvRes.hit) {
+      throw new AppHttpError(503, 'Koneksi ke Redis / KV sedang bermasalah. Coba beberapa saat lagi.');
     }
+    const cleaned = sanitizeWarehouseState(kvRes.value);
+    memoryWarehouseState = cleaned;
+    return cleaned;
   }
   if (memoryWarehouseState) return memoryWarehouseState;
   const fromDisk = readJsonFromPaths<unknown>('warehouse-state.json', 'sgp-warehouse-state.json');
@@ -768,36 +858,24 @@ async function writeSharedWarehouseState(state: SharedWarehouseState): Promise<v
   if (hasPostgresConfig()) {
     const ok = await pgSetJson('sgp:warehouse:state', state);
     if (!ok) {
-      throw new Error('Gagal menyimpan data gudang ke database PostgreSQL.');
+      throw new AppHttpError(503, 'Gagal menyimpan data gudang ke database PostgreSQL.');
     }
-  } else if (getKvConfig()) {
+    memoryWarehouseState = state;
+    invalidateServerStockIndexCache();
+    return;
+  }
+  if (getKvConfig()) {
     const ok = await kvSetJson('sgp:warehouse:state', state);
     if (!ok) {
-      throw new Error('Gagal menyimpan data gudang ke Redis / KV.');
+      throw new AppHttpError(503, 'Gagal menyimpan data gudang ke Redis / KV.');
     }
+    memoryWarehouseState = state;
+    invalidateServerStockIndexCache();
+    return;
   }
   memoryWarehouseState = state;
   invalidateServerStockIndexCache();
   writeJsonToPaths('warehouse-state.json', 'sgp-warehouse-state.json', state);
-}
-
-async function writeSharedWarehouseStateCas(
-  expectedRevision: number,
-  state: SharedWarehouseState
-): Promise<{ conflict: boolean }> {
-  if (hasPostgresConfig()) {
-    const cas = await pgCasWarehouseState('sgp:warehouse:state', expectedRevision, state);
-    if (cas.conflict) return { conflict: true };
-    if (!cas.ok) {
-      throw new Error('Gagal menyimpan data gudang ke database PostgreSQL.');
-    }
-    memoryWarehouseState = state;
-    invalidateServerStockIndexCache();
-    writeJsonToPaths('warehouse-state.json', 'sgp-warehouse-state.json', state);
-    return { conflict: false };
-  }
-  await writeSharedWarehouseState(state);
-  return { conflict: false };
 }
 
 function sanitizeDeltaLogEntries(raw: unknown): DeltaLogEntry[] {
@@ -822,19 +900,21 @@ function sanitizeDeltaLogEntries(raw: unknown): DeltaLogEntry[] {
 async function readWarehouseDeltas(): Promise<DeltaLogEntry[]> {
   if (hasPostgresConfig()) {
     const pgRes = await pgGetJson<unknown>('sgp:warehouse:deltas');
-    if (pgRes.hit) {
-      const cleaned = sanitizeDeltaLogEntries(pgRes.value);
-      memoryWarehouseDeltas = cleaned;
-      return cleaned;
+    if (!pgRes.hit) {
+      throw new AppHttpError(503, 'Koneksi ke database PostgreSQL sedang bermasalah saat membaca delta.');
     }
+    const cleaned = sanitizeDeltaLogEntries(pgRes.value);
+    memoryWarehouseDeltas = cleaned;
+    return cleaned;
   }
   if (getKvConfig()) {
     const kvRes = await kvGetJson<unknown>('sgp:warehouse:deltas');
-    if (kvRes.hit) {
-      const cleaned = sanitizeDeltaLogEntries(kvRes.value);
-      memoryWarehouseDeltas = cleaned;
-      return cleaned;
+    if (!kvRes.hit) {
+      throw new AppHttpError(503, 'Koneksi ke Redis / KV sedang bermasalah saat membaca delta.');
     }
+    const cleaned = sanitizeDeltaLogEntries(kvRes.value);
+    memoryWarehouseDeltas = cleaned;
+    return cleaned;
   }
   if (memoryWarehouseDeltas) return memoryWarehouseDeltas;
   const fromDisk = readJsonFromPaths<unknown>('warehouse-deltas.json', 'sgp-warehouse-deltas.json');
@@ -843,23 +923,31 @@ async function readWarehouseDeltas(): Promise<DeltaLogEntry[]> {
   return cleaned;
 }
 
-async function appendWarehouseDelta(entry: DeltaLogEntry): Promise<void> {
-  try {
-    const prev = await readWarehouseDeltas();
-    const minRev = Math.max(1, entry.revision - MAX_DELTA_LOG_ENTRIES + 1);
-    const filtered = prev.filter((e) => e.revision >= minRev && e.revision < entry.revision);
-    filtered.push(entry);
-    const next = filtered.slice(-MAX_DELTA_LOG_ENTRIES);
-    memoryWarehouseDeltas = next;
-    writeJsonToPaths('warehouse-deltas.json', 'sgp-warehouse-deltas.json', next);
-    if (hasPostgresConfig()) {
-      await pgSetJson('sgp:warehouse:deltas', next);
-    } else if (getKvConfig()) {
-      await kvSetJson('sgp:warehouse:deltas', next);
+async function appendWarehouseDeltaUnsafe(entry: DeltaLogEntry): Promise<void> {
+  const prev = await readWarehouseDeltas();
+  const minRev = Math.max(1, entry.revision - MAX_DELTA_LOG_ENTRIES + 1);
+  const filtered = prev.filter((e) => e.revision >= minRev && e.revision < entry.revision);
+  filtered.push(entry);
+  filtered.sort((a, b) => a.revision - b.revision);
+  const next = filtered.slice(-MAX_DELTA_LOG_ENTRIES);
+  if (hasPostgresConfig()) {
+    const ok = await pgSetJson('sgp:warehouse:deltas', next);
+    if (!ok) {
+      throw new AppHttpError(503, 'Gagal menyimpan log delta ke database PostgreSQL.');
     }
-  } catch {
-    // Delta log is an optimization cache; never fail primary warehouse save if delta persistence fails
+    memoryWarehouseDeltas = next;
+    return;
   }
+  if (getKvConfig()) {
+    const ok = await kvSetJson('sgp:warehouse:deltas', next);
+    if (!ok) {
+      throw new AppHttpError(503, 'Gagal menyimpan log delta ke Redis / KV.');
+    }
+    memoryWarehouseDeltas = next;
+    return;
+  }
+  memoryWarehouseDeltas = next;
+  writeJsonToPaths('warehouse-deltas.json', 'sgp-warehouse-deltas.json', next);
 }
 
 function collectContiguousDeltas(
@@ -907,9 +995,11 @@ function verifyPlainSecret(candidate: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-function issueSessionToken(role: AppRole, secret: Buffer): { token: string; role: AppRole; expiresAt: number } {
+function issueSessionToken(role: AppRole, secret: Buffer, email: string): { token: string; role: AppRole; expiresAt: number } {
   const now = Date.now();
+  const sub = String(email || '').trim().toLowerCase();
   const payload: PinSessionPayload = {
+    sub,
     role,
     iat: now,
     exp: now + SESSION_TTL_MS,
@@ -919,7 +1009,11 @@ function issueSessionToken(role: AppRole, secret: Buffer): { token: string; role
   return { token: `${body}.${sig}`, role, expiresAt: payload.exp };
 }
 
-function verifySessionToken(rawToken: string | null | undefined, secret: Buffer): PinSessionPayload | null {
+function verifySessionToken(
+  rawToken: string | null | undefined,
+  secret: Buffer,
+  expectedEmail?: string | null
+): PinSessionPayload | null {
   if (!rawToken || typeof rawToken !== 'string') return null;
   const parts = rawToken.trim().split('.');
   if (parts.length !== 2) return null;
@@ -933,10 +1027,15 @@ function verifySessionToken(rawToken: string | null | undefined, secret: Buffer)
     const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as PinSessionPayload;
     if (
       !parsed ||
+      typeof parsed.sub !== 'string' ||
+      !parsed.sub.trim() ||
       (parsed.role !== 'admin' && parsed.role !== 'super_admin') ||
       typeof parsed.exp !== 'number' ||
       Date.now() > parsed.exp
     ) {
+      return null;
+    }
+    if (expectedEmail && parsed.sub.trim().toLowerCase() !== expectedEmail.trim().toLowerCase()) {
       return null;
     }
     return parsed;
@@ -1177,13 +1276,244 @@ async function getAppAuthSessionIfAllowed(req: Request): Promise<{ satisfied: bo
   const [accounts, secret] = await Promise.all([getConfiguredAccountsInfo(), getSessionSecretAsync()]);
   const rawSession = extractValidAppAuthSession(req, secret);
   const activeSession = isSessionActiveForAccounts(rawSession, accounts);
-  if (!accounts.configured) {
-    return { satisfied: true, session: activeSession };
+  if (!accounts.configured || !activeSession) {
+    return { satisfied: false, session: null };
   }
   if (req.method !== 'GET' && req.method !== 'HEAD' && !isOriginSafeForCookieMutation(req)) {
     return { satisfied: false, session: null };
   }
-  return { satisfied: Boolean(activeSession), session: activeSession };
+  return { satisfied: true, session: activeSession };
+}
+
+function roleRankServer(role: AppAuthRole | null | undefined): number {
+  if (role === 'super_admin') return 3;
+  if (role === 'admin') return 2;
+  return 1;
+}
+
+function resolveRequestRole(
+  authSession: AppAuthSessionPayload | null,
+  pinSession: PinSessionPayload | null
+): AppAuthRole {
+  const maxR = Math.max(roleRankServer(authSession?.role), roleRankServer(pinSession?.role));
+  if (maxR >= 3) return 'super_admin';
+  if (maxR === 2) return 'admin';
+  return 'stockkeeper';
+}
+
+const SUPER_ADMIN_ONLY_COLLECTIONS = new Set([
+  'master',
+  'lokasi',
+  'opening',
+  'allstock',
+  'defect',
+  'cycleCounts',
+]);
+const ADMIN_OR_SUPER_COLLECTIONS = new Set(['suppliers', 'inboundRegister']);
+const STOCKKEEPER_ALLOWED_COLLECTIONS = new Set(['masuk', 'keluar', 'pindah', 'batches']);
+const ADMIN_TX_FIELDS = [
+  'ancanthoDone',
+  'ancanthoBy',
+  'ancanthoAt',
+  'ancanthoKet',
+  'inboundQty',
+  'supplier',
+  'po_delivery_number',
+  'noDoc',
+  'vehicle_plate_number',
+  'noPlat',
+  'driver_name',
+  'driver',
+] as const;
+
+function txFieldNorm(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'boolean') return val ? 'true' : 'false';
+  return String(val).trim();
+}
+
+function authorizeWarehouseDelta(
+  role: AppAuthRole,
+  currentState: SharedWarehouseState,
+  delta: WarehouseSnapshotDelta | null,
+  forceOverwrite: boolean
+): { ok: true } | { ok: false; status: number; error: string } {
+  if (forceOverwrite && role !== 'super_admin') {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Hanya Super Admin yang berhak melakukan force overwrite data gudang.',
+    };
+  }
+  if (!delta) return { ok: true };
+
+  if (delta.removedWarehouses && delta.removedWarehouses.length > 0 && role !== 'super_admin') {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Hanya Super Admin yang berhak menghapus gudang.',
+    };
+  }
+
+  if (delta.warehousesMeta !== undefined && role !== 'super_admin') {
+    const isInitialDefaultSeed =
+      currentState.revision === 0 &&
+      currentState.warehousesMeta.length === 0 &&
+      delta.warehousesMeta.length === 1 &&
+      delta.warehousesMeta[0].id === 'gp1';
+    if (!isInitialDefaultSeed) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Hanya Super Admin yang berhak menambah, mengubah nama, atau menghapus daftar gudang.',
+      };
+    }
+  }
+
+  for (const [wid, patch] of Object.entries(delta.warehouses || {})) {
+    const prevWh = isPlainObject(currentState.warehouses?.[wid]) ? currentState.warehouses[wid] : {};
+    const isBrandNewDefaultWh =
+      currentState.revision === 0 && Object.keys(prevWh).length === 0 && wid === 'gp1';
+
+    if (patch.scalars && Object.keys(patch.scalars).length > 0 && role !== 'super_admin') {
+      const onlyInitialDefaultScalars =
+        isBrandNewDefaultWh &&
+        Object.entries(patch.scalars).every(([k, v]) => {
+          if (k === 'min') return Number(v) === 10;
+          if (k === 'mode') return v === 'mut';
+          if (k === 'cover') return Number(v) === 7;
+          if (k === 'expMonths') return Number(v) === 7;
+          if (k === 'cutoff') return typeof v === 'string';
+          return false;
+        });
+      if (!onlyInitialDefaultScalars) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Hanya Super Admin yang berhak mengubah konfigurasi/parameter gudang.',
+        };
+      }
+    }
+
+    if (patch.metaMaps) {
+      if (patch.metaMaps.lokasiMeta && Object.keys(patch.metaMaps.lokasiMeta).length > 0 && role !== 'super_admin') {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Hanya Super Admin yang berhak mengubah metadata lokasi rak.',
+        };
+      }
+      if (patch.metaMaps.supplierMeta && Object.keys(patch.metaMaps.supplierMeta).length > 0 && role === 'stockkeeper') {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Stockkeeper tidak berwenang mengubah data supplier.',
+        };
+      }
+      for (const mk of Object.keys(patch.metaMaps)) {
+        if (mk !== 'lokasiMeta' && mk !== 'supplierMeta' && role !== 'super_admin') {
+          return {
+            ok: false,
+            status: 403,
+            error: `Role ${role} tidak berwenang mengubah ${mk}.`,
+          };
+        }
+      }
+    }
+
+    if (patch.collections) {
+      for (const [colKey, colPatch] of Object.entries(patch.collections)) {
+        if (colKey === 'auditLogs') {
+          if (role === 'stockkeeper') {
+            if ((colPatch.upserts && colPatch.upserts.length > 0) || (colPatch.removes && colPatch.removes.length > 0)) {
+              return {
+                ok: false,
+                status: 403,
+                error: 'Role Stockkeeper tidak berwenang mengirim atau mengubah auditLogs.',
+              };
+            }
+            continue;
+          }
+          if (colPatch.removes && colPatch.removes.length > 0) {
+            return {
+              ok: false,
+              status: 403,
+              error: 'Audit log tidak dapat dihapus.',
+            };
+          }
+          continue;
+        }
+        if (SUPER_ADMIN_ONLY_COLLECTIONS.has(colKey) && role !== 'super_admin') {
+          return {
+            ok: false,
+            status: 403,
+            error: `Hanya Super Admin yang berhak mengubah data ${colKey}.`,
+          };
+        }
+        if (ADMIN_OR_SUPER_COLLECTIONS.has(colKey) && role === 'stockkeeper') {
+          return {
+            ok: false,
+            status: 403,
+            error: `Role Stockkeeper tidak berwenang mengubah data ${colKey}.`,
+          };
+        }
+        if (!STOCKKEEPER_ALLOWED_COLLECTIONS.has(colKey) && !ADMIN_OR_SUPER_COLLECTIONS.has(colKey) && role !== 'super_admin') {
+          return {
+            ok: false,
+            status: 403,
+            error: `Role ${role} tidak berwenang mengubah ${colKey}.`,
+          };
+        }
+        if ((colKey === 'masuk' || colKey === 'keluar') && role === 'stockkeeper') {
+          const prevArr = Array.isArray(prevWh[colKey]) ? (prevWh[colKey] as unknown[]).filter(isPlainObject) : [];
+          const prevById = new Map<string, Record<string, unknown>>();
+          for (const item of prevArr) {
+            const idStr = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : '';
+            if (idStr) prevById.set(idStr, item);
+          }
+          for (const remId of colPatch.removes || []) {
+            const existing = prevById.get(String(remId));
+            if (existing && existing.ancanthoDone === true) {
+              return {
+                ok: false,
+                status: 403,
+                error: 'Stockkeeper tidak dapat menghapus transaksi yang sudah disetujui Admin.',
+              };
+            }
+          }
+          for (const rawUpsert of colPatch.upserts || []) {
+            if (!isPlainObject(rawUpsert)) continue;
+            const idStr = typeof rawUpsert.id === 'string' && rawUpsert.id.trim() ? rawUpsert.id.trim() : '';
+            const prevItem = idStr ? prevById.get(idStr) : undefined;
+            if (!prevItem) {
+              if (
+                rawUpsert.ancanthoDone === true ||
+                (rawUpsert.inboundQty !== null && rawUpsert.inboundQty !== undefined && rawUpsert.inboundQty !== '')
+              ) {
+                return {
+                  ok: false,
+                  status: 403,
+                  error: 'Stockkeeper tidak berwenang menandai Done Ancantho atau mengisi Qty Surat Jalan.',
+                };
+              }
+            } else {
+              for (const field of ADMIN_TX_FIELDS) {
+                if (txFieldNorm(rawUpsert[field]) !== txFieldNorm(prevItem[field])) {
+                  return {
+                    ok: false,
+                    status: 403,
+                    error: `Stockkeeper tidak berwenang mengubah kolom approval admin (${field}).`,
+                  };
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return { ok: true };
 }
 
 function getClientKey(req: Request): string {
@@ -1467,6 +1797,67 @@ export function formatServerWibDateTime(ms = Date.now()): string {
   return `${dd}/${mm}/${yyyy} ${hh}:${min}:${sec}`;
 }
 
+export function todayServerWibISO(ms = Date.now()): string {
+  const safeMs = Number.isFinite(ms) ? ms : Date.now();
+  const wib = new Date(safeMs + SERVER_WIB_OFFSET_MS);
+  const yyyy = wib.getUTCFullYear();
+  const mm = pad2Server(wib.getUTCMonth() + 1);
+  const dd = pad2Server(wib.getUTCDate());
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function buildAuditLogsMetaMap(
+  warehouses: Record<string, Record<string, unknown>>,
+  returnedCounts?: Record<string, number>
+): Record<string, { total: number; returned: number }> {
+  const meta: Record<string, { total: number; returned: number }> = {};
+  for (const [wid, rawWh] of Object.entries(warehouses || {})) {
+    const wh = isPlainObject(rawWh) ? rawWh : {};
+    const total = Array.isArray(wh.auditLogs) ? wh.auditLogs.length : 0;
+    const returned = returnedCounts && typeof returnedCounts[wid] === 'number' ? returnedCounts[wid] : 0;
+    meta[wid] = { total, returned };
+  }
+  return meta;
+}
+
+function redactWarehousesAuditLogs(
+  warehouses: Record<string, Record<string, unknown>>
+): {
+  warehouses: Record<string, Record<string, unknown>>;
+  auditLogsMeta: Record<string, { total: number; returned: number }>;
+} {
+  const out: Record<string, Record<string, unknown>> = {};
+  const auditLogsMeta: Record<string, { total: number; returned: number }> = {};
+  for (const [wid, rawWh] of Object.entries(warehouses || {})) {
+    const wh = isPlainObject(rawWh) ? { ...rawWh } : {};
+    const total = Array.isArray(wh.auditLogs) ? wh.auditLogs.length : 0;
+    wh.auditLogs = [];
+    auditLogsMeta[wid] = { total, returned: 0 };
+    out[wid] = wh;
+  }
+  return { warehouses: out, auditLogsMeta };
+}
+
+function parseServerWibTimestampToMs(val: unknown): number {
+  if (typeof val !== 'string') return 0;
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2}):(\d{2})/.exec(val.trim());
+  if (!m) return 0;
+  const dd = Number(m[1]);
+  const mm = Number(m[2]) - 1;
+  const yyyy = Number(m[3]);
+  const hh = Number(m[4]);
+  const min = Number(m[5]);
+  const sec = Number(m[6]);
+  return Date.UTC(yyyy, mm, dd, hh, min, sec) - SERVER_WIB_OFFSET_MS;
+}
+
+function getAuditEntryMs(lg: Record<string, unknown>): number {
+  if (typeof lg.timestamp_ms === 'number' && Number.isFinite(lg.timestamp_ms) && lg.timestamp_ms > 0) {
+    return lg.timestamp_ms;
+  }
+  return parseServerWibTimestampToMs(lg.timestamp_wib);
+}
+
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
@@ -1700,48 +2091,64 @@ export function stampServerWarehouseState(
       nextWh[col.key] = stampedArr;
     }
 
-    // Merge / preserve auditLogs (append-only protection + cap at 1500)
+    // Merge / preserve auditLogs (append-only protection, newest-first order, cap at 1500)
     const prevLogs = Array.isArray(prevWh.auditLogs)
       ? (prevWh.auditLogs as unknown[]).filter(isPlainObject)
       : [];
     const incomingLogs = Array.isArray(nextWh.auditLogs)
       ? (nextWh.auditLogs as unknown[]).filter(isPlainObject)
       : [];
-    const mergedMap = new Map<string, Record<string, unknown>>();
+    const mergedMap = new Map<string, { item: Record<string, unknown>; seq: number }>();
     const clientCoveredKeys = new Set<string>();
     const prevLogIds = new Set<string>();
-    for (const lg of prevLogs) {
-      const id = typeof lg.id === 'string' && lg.id.trim() ? lg.id : '';
+
+    const prevLen = prevLogs.length;
+    prevLogs.forEach((lg, idx) => {
+      const id = typeof lg.id === 'string' && lg.id.trim() ? lg.id.trim() : '';
       if (id) {
-        mergedMap.set(id, lg);
+        mergedMap.set(id, { item: lg, seq: prevLen - idx });
         prevLogIds.add(id);
       }
-    }
-    for (const lg of incomingLogs) {
-      const id = typeof lg.id === 'string' && lg.id.trim() ? lg.id : '';
-      if (!id) continue;
-      mergedMap.set(id, {
+    });
+
+    const incLen = incomingLogs.length;
+    incomingLogs.forEach((lg, idx) => {
+      const id = typeof lg.id === 'string' && lg.id.trim() ? lg.id.trim() : '';
+      if (!id) return;
+      const existing = mergedMap.get(id);
+      const stamped = {
         ...lg,
         timestamp_wib:
           (typeof lg.timestamp_wib === 'string' && lg.timestamp_wib.trim()) || wibNow,
         timestamp_ms:
           typeof lg.timestamp_ms === 'number' && Number.isFinite(lg.timestamp_ms) ? lg.timestamp_ms : nowMs,
         actor: (typeof lg.actor === 'string' && lg.actor.trim()) || actorEmail,
-      });
+      };
+      const seq = existing ? existing.seq : prevLen + 100000 + (incLen - idx);
+      mergedMap.set(id, { item: stamped, seq });
       if (!prevLogIds.has(id) && typeof lg.entityId === 'string' && typeof lg.module === 'string') {
         clientCoveredKeys.add(`${lg.module}::${lg.entityId}`);
       }
-    }
-    for (const lg of serverLogs) {
+    });
+
+    const srvLen = serverLogs.length;
+    serverLogs.forEach((lg, idx) => {
       const id = typeof lg.id === 'string' ? lg.id : '';
       const coverKey = `${String(lg.module || '')}::${String(lg.entityId || '')}`;
       if (id && !clientCoveredKeys.has(coverKey)) {
-        mergedMap.set(id, lg);
+        mergedMap.set(id, { item: lg, seq: prevLen + 200000 + (srvLen - idx) });
       }
-    }
+    });
+
     if (mergedMap.size > 0) {
       const combined = Array.from(mergedMap.values());
-      nextWh.auditLogs = combined.slice(-SERVER_MAX_AUDIT_LOGS);
+      combined.sort((a, b) => {
+        const am = getAuditEntryMs(a.item);
+        const bm = getAuditEntryMs(b.item);
+        if (bm !== am) return bm - am;
+        return b.seq - a.seq;
+      });
+      nextWh.auditLogs = combined.slice(0, SERVER_MAX_AUDIT_LOGS).map((x) => x.item);
     }
 
     out[wid] = nextWh;
@@ -1750,7 +2157,12 @@ export function stampServerWarehouseState(
   return out;
 }
 
-export function createApp() {
+export interface CreateAppOptions {
+  now?: () => number;
+}
+
+export function createApp(options?: CreateAppOptions) {
+  const getNowMs = options?.now || (() => Date.now());
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -1799,26 +2211,45 @@ export function createApp() {
     next();
   });
 
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({
-      ok: true,
-      timestamp: new Date().toISOString(),
-      storageMode: getStorageMode(),
-      hasSessionSecret: hasStrongSessionSecret(),
-    });
-  });
+  app.get(
+    '/api/health',
+    asyncHandler(async (_req: Request, res: Response) => {
+      const [storedAuth, storedPins] = await Promise.all([readStoredAuth(), readStoredPins()]);
+      const missingEnvVars = getMissingProductionEnvVars({
+        hasStoredAuth: Boolean(storedAuth),
+        hasStoredPins: Boolean(storedPins),
+      });
+      res.json({
+        ok: true,
+        timestamp: new Date(getNowMs()).toISOString(),
+        storageMode: getStorageMode(),
+        hasSessionSecret: hasStrongSessionSecret(),
+        productionEnvReady: missingEnvVars.length === 0,
+        missingEnvVars,
+      });
+    })
+  );
 
   app.get(
     '/api/auth/status',
     asyncHandler(async (req: Request, res: Response) => {
-      const [accounts, secret] = await Promise.all([getConfiguredAccountsInfo(), getSessionSecretAsync()]);
+      const [accounts, storedAuth, storedPins, secret] = await Promise.all([
+        getConfiguredAccountsInfo(),
+        readStoredAuth(),
+        readStoredPins(),
+        getSessionSecretAsync(),
+      ]);
+      const missingEnvVars = getMissingProductionEnvVars({
+        hasStoredAuth: Boolean(storedAuth),
+        hasStoredPins: Boolean(storedPins),
+      });
       const rawSession = extractValidAppAuthSession(req, secret);
       const session = isSessionActiveForAccounts(rawSession, accounts);
 
       let refreshedToken: string | null = null;
       const rememberDevice = session ? session.remember !== false : true;
       if (session && rememberDevice) {
-        const shouldRenew = session.remember === undefined || Date.now() - session.iat > SLIDING_RENEWAL_INTERVAL_MS;
+        const shouldRenew = session.remember === undefined || getNowMs() - session.iat > SLIDING_RENEWAL_INTERVAL_MS;
         if (shouldRenew) {
           const pwv = accounts.activeVersions.get(session.sub.toLowerCase()) || '';
           const issued = issueAppAuthToken(session.sub, session.role, secret, true, pwv);
@@ -1827,6 +2258,7 @@ export function createApp() {
         }
       }
 
+      res.setHeader('Cache-Control', 'no-store');
       res.json({
         configured: accounts.configured,
         envManaged: accounts.envManaged,
@@ -1837,6 +2269,8 @@ export function createApp() {
         token: refreshedToken,
         storageMode: getStorageMode(),
         hasSessionSecret: hasStrongSessionSecret(),
+        productionEnvReady: missingEnvVars.length === 0,
+        missingEnvVars,
       });
     })
   );
@@ -1849,6 +2283,13 @@ export function createApp() {
         return;
       }
 
+      if (isStrictProductionMode() && !hasPostgresConfig() && !getKvConfig()) {
+        res.status(503).json({
+          error: 'Konfigurasi penyimpanan production (PostgreSQL) belum tersedia.',
+        });
+        return;
+      }
+
       const envAuth = getEnvAuth();
       if (envAuth) {
         res.status(409).json({
@@ -1858,8 +2299,29 @@ export function createApp() {
         return;
       }
 
+      if (isStrictProductionMode() && process.env.ALLOW_BOOTSTRAP_SETUP !== '1') {
+        const missingEnvVars = getMissingProductionEnvVars({ forBootstrap: true });
+        res.status(403).json({
+          error:
+            missingEnvVars.length > 0
+              ? `Pendaftaran awal dinonaktifkan di production. Lengkapi environment variable: ${missingEnvVars.join(', ')}`
+              : 'Pendaftaran akun bootstrap dinonaktifkan di environment production.',
+          missingEnvVars,
+        });
+        return;
+      }
+
+      const setupRateKey = `${getClientKey(req)}:app_setup`;
+      if (isRateLimited(setupRateKey)) {
+        res.status(429).json({
+          error: 'Terlalu banyak percobaan setup gagal. Tunggu 5 menit sebelum mencoba lagi.',
+        });
+        return;
+      }
+
       const parsed = appAuthCredsSchema.safeParse(req.body);
       if (!parsed.success) {
+        recordFailure(setupRateKey);
         res.status(400).json({ error: parsed.error.issues[0]?.message || 'Email atau password tidak valid.' });
         return;
       }
@@ -1869,13 +2331,15 @@ export function createApp() {
       const claimed = await writeStoredAuthIfAbsent({
         email: emailLower,
         passwordHash,
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(getNowMs()).toISOString(),
       });
       if (!claimed) {
+        recordFailure(setupRateKey);
         res.status(409).json({ error: 'Akun login awal sudah dibuat. Silakan langsung masuk.' });
         return;
       }
 
+      clearFailures(setupRateKey);
       const secret = await getSessionSecretAsync();
       const rememberDevice = parsed.data.rememberDevice !== false;
       const issued = issueAppAuthToken(emailLower, 'stockkeeper', secret, rememberDevice, computePasswordVersion(passwordHash));
@@ -1993,7 +2457,7 @@ export function createApp() {
         res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
         return;
       }
-      const pinSession = verifySessionToken(extractPinToken(req), secret);
+      const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
       if (!pinSession || pinSession.role !== 'super_admin') {
         res.status(403).json({ error: 'Hanya Super Admin yang dapat mengelola daftar akun operator.' });
         return;
@@ -2028,7 +2492,7 @@ export function createApp() {
         res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
         return;
       }
-      const pinSession = verifySessionToken(extractPinToken(req), secret);
+      const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
       if (!pinSession || pinSession.role !== 'super_admin') {
         res.status(403).json({ error: 'Hanya Super Admin yang dapat menambah atau memperbarui akun operator.' });
         return;
@@ -2101,7 +2565,7 @@ export function createApp() {
         res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
         return;
       }
-      const pinSession = verifySessionToken(extractPinToken(req), secret);
+      const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
       if (!pinSession || pinSession.role !== 'super_admin') {
         res.status(403).json({ error: 'Hanya Super Admin yang dapat menghapus akun operator.' });
         return;
@@ -2139,14 +2603,19 @@ export function createApp() {
   app.get(
     '/api/pin/status',
     asyncHandler(async (req: Request, res: Response) => {
+      const authState = await getAppAuthSessionIfAllowed(req);
+      if (!authState.satisfied) {
+        res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
+        return;
+      }
       const envPins = getEnvPins();
-      const [stored, authState, secret] = await Promise.all([
+      const [stored, secret] = await Promise.all([
         readStoredPins(),
-        getAppAuthSessionIfAllowed(req),
         getSessionSecretAsync(),
       ]);
       const token = extractPinToken(req);
-      const session = authState.satisfied ? verifySessionToken(token, secret) : null;
+      const session = verifySessionToken(token, secret, authState.session?.sub);
+      res.setHeader('Cache-Control', 'no-store');
       res.json({
         configured: Boolean(envPins || stored),
         envManaged: Boolean(envPins),
@@ -2167,11 +2636,26 @@ export function createApp() {
         return;
       }
 
+      if (isStrictProductionMode() && !hasPostgresConfig() && !getKvConfig()) {
+        res.status(503).json({
+          error: 'Konfigurasi penyimpanan production (PostgreSQL) belum tersedia.',
+        });
+        return;
+      }
+
       const envPins = getEnvPins();
       if (envPins) {
         res.status(409).json({
           error: 'PIN dikelola melalui environment variable server (ADMIN_BACKUP_PIN & SUPER_ADMIN_BACKUP_PIN).',
           envManaged: true,
+        });
+        return;
+      }
+
+      const existing = await readStoredPins();
+      if (!existing && isStrictProductionMode() && process.env.ALLOW_BOOTSTRAP_SETUP !== '1') {
+        res.status(403).json({
+          error: 'Pengaturan PIN awal secara terbuka dinonaktifkan di production. Konfigurasikan ADMIN_BACKUP_PIN & SUPER_ADMIN_BACKUP_PIN.',
         });
         return;
       }
@@ -2188,10 +2672,16 @@ export function createApp() {
         return;
       }
 
-      const existing = await readStoredPins();
       if (existing) {
+        const pinSetupRateKey = `${getClientKey(req)}:pin_setup`;
+        if (isRateLimited(pinSetupRateKey)) {
+          res.status(429).json({
+            error: 'Terlalu banyak percobaan PIN salah. Tunggu 5 menit sebelum mencoba lagi.',
+          });
+          return;
+        }
         const token = extractPinToken(req);
-        const session = verifySessionToken(token, secret);
+        const session = verifySessionToken(token, secret, authState.session?.sub);
         const hasValidSession = session?.role === 'super_admin';
         const hasValidCurrentPin =
           typeof currentSuperAdminPin === 'string' &&
@@ -2199,17 +2689,19 @@ export function createApp() {
           verifySecretHash(currentSuperAdminPin, existing.superAdminHash);
 
         if (!hasValidSession && !hasValidCurrentPin) {
+          recordFailure(pinSetupRateKey);
           res.status(403).json({
             error: 'Masukkan PIN Super Admin lama atau aktifkan sesi Super Admin terlebih dahulu.',
           });
           return;
         }
+        clearFailures(pinSetupRateKey);
       }
 
       const nextPinRecord: StoredPinRecord = {
         adminHash: hashSecret(adminPin),
         superAdminHash: hashSecret(superAdminPin),
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(getNowMs()).toISOString(),
       };
 
       if (!existing) {
@@ -2224,7 +2716,7 @@ export function createApp() {
         await writeStoredPins(nextPinRecord);
       }
 
-      const issued = issueSessionToken('super_admin', secret);
+      const issued = issueSessionToken('super_admin', secret, authState.session?.sub || '');
       res.json(issued);
     })
   );
@@ -2267,7 +2759,7 @@ export function createApp() {
         }
 
         clearFailures(rateKey);
-        res.json(issueSessionToken(targetRole, secret));
+        res.json(issueSessionToken(targetRole, secret, authState.session?.sub || ''));
         return;
       }
 
@@ -2292,27 +2784,37 @@ export function createApp() {
       }
 
       clearFailures(rateKey);
-      res.json(issueSessionToken(targetRole, secret));
+      res.json(issueSessionToken(targetRole, secret, authState.session?.sub || ''));
     })
   );
 
   app.get(
     '/api/warehouse/state',
     asyncHandler(async (req: Request, res: Response) => {
-      const authState = await getAppAuthSessionIfAllowed(req);
+      const [authState, secret] = await Promise.all([
+        getAppAuthSessionIfAllowed(req),
+        getSessionSecretAsync(),
+      ]);
       if (!authState.satisfied) {
         res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
         return;
       }
 
+      const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
+      const effectiveRole = resolveRequestRole(authState.session, pinSession);
       const sinceRaw = typeof req.query.since === 'string' && req.query.since !== '' ? Number(req.query.since) : NaN;
       const compact = req.query.compact === '1' || req.query.compact === 'true';
+      const requestedWarehouseId =
+        typeof req.query.warehouseId === 'string' && req.query.warehouseId.trim()
+          ? req.query.warehouseId.trim()
+          : '';
       const storageMode = getStorageMode();
-      const nowMs = Date.now();
+      const nowMs = getNowMs();
       const fastMeta = await readSharedWarehouseMeta();
+      const roleScope = effectiveRole === 'stockkeeper' ? 'sk' : 'adm';
 
       if (fastMeta) {
-        const fastEtag = `W/"wh-rev-${fastMeta.revision}-s${Number.isFinite(sinceRaw) ? sinceRaw : 'full'}-c${compact ? 1 : 0}"`;
+        const fastEtag = `W/"wh-rev-${fastMeta.revision}-s${Number.isFinite(sinceRaw) ? sinceRaw : 'full'}-c${compact ? 1 : 0}-w${requestedWarehouseId || 'all'}-${roleScope}"`;
         res.setHeader('ETag', fastEtag);
         res.setHeader('Cache-Control', 'private, no-cache');
         if (String(req.headers['if-none-match'] || '').trim() === fastEtag) {
@@ -2332,8 +2834,8 @@ export function createApp() {
         }
       }
 
-      const state = await readSharedWarehouseState();
-      const etag = `W/"wh-rev-${state.revision}-s${Number.isFinite(sinceRaw) ? sinceRaw : 'full'}-c${compact ? 1 : 0}"`;
+      const state = await readSharedWarehouseState(Boolean(fastMeta));
+      const etag = `W/"wh-rev-${state.revision}-s${Number.isFinite(sinceRaw) ? sinceRaw : 'full'}-c${compact ? 1 : 0}-w${requestedWarehouseId || 'all'}-${roleScope}"`;
       res.setHeader('ETag', etag);
       res.setHeader('Cache-Control', 'private, no-cache');
       if (String(req.headers['if-none-match'] || '').trim() === etag) {
@@ -2357,7 +2859,21 @@ export function createApp() {
         const deltas = await readWarehouseDeltas();
         const sequence = collectContiguousDeltas(deltas, Math.floor(sinceRaw), state.revision);
         if (sequence && sequence.length > 0) {
-          const mergedDelta = mergeSnapshotDeltas(sequence);
+          let mergedDelta = mergeSnapshotDeltas(sequence);
+          if (effectiveRole === 'stockkeeper' && mergedDelta.warehouses) {
+            const cleanedWhs: Record<string, typeof mergedDelta.warehouses[string]> = {};
+            for (const [wid, wp] of Object.entries(mergedDelta.warehouses)) {
+              if (wp.collections && 'auditLogs' in wp.collections) {
+                const { auditLogs: _omitted, ...restCols } = wp.collections;
+                const nextWp = { ...wp, collections: restCols };
+                if (Object.keys(restCols).length === 0) delete nextWp.collections;
+                cleanedWhs[wid] = nextWp;
+              } else {
+                cleanedWhs[wid] = wp;
+              }
+            }
+            mergedDelta = { ...mergedDelta, warehouses: cleanedWhs };
+          }
           res.json({
             changed: true,
             mode: 'delta',
@@ -2366,6 +2882,7 @@ export function createApp() {
             updatedBy: state.updatedBy,
             serverTimeMs: nowMs,
             delta: mergedDelta,
+            auditLogsMeta: buildAuditLogsMetaMap(state.warehouses),
             storageMode,
           });
           return;
@@ -2373,18 +2890,56 @@ export function createApp() {
       }
 
       if (compact) {
-        const trimmed = trimAuditLogsInWarehouses(state.warehouses, 80);
+        const keepAudit = effectiveRole === 'stockkeeper' ? 0 : 80;
+        const targetWhIds =
+          requestedWarehouseId && state.warehousesMeta.some((m) => m.id === requestedWarehouseId)
+            ? [requestedWarehouseId]
+            : null;
+        const sourceWarehouses: Record<string, Record<string, unknown>> = targetWhIds
+          ? Object.fromEntries(
+              targetWhIds
+                .filter((wid) => isPlainObject(state.warehouses[wid]))
+                .map((wid) => [wid, state.warehouses[wid]])
+            )
+          : state.warehouses;
+        const processed =
+          keepAudit === 0
+            ? redactWarehousesAuditLogs(sourceWarehouses)
+            : trimAuditLogsInWarehouses(sourceWarehouses, keepAudit);
+        const returnedAuditCounts: Record<string, number> = {};
+        for (const [wid, pMeta] of Object.entries(processed.auditLogsMeta)) {
+          returnedAuditCounts[wid] = pMeta.returned;
+        }
         res.json({
           changed: true,
           mode: 'full',
           compact: true,
+          partialWarehouses: Boolean(targetWhIds && targetWhIds.length < state.warehousesMeta.length),
+          hydratedWarehouseIds: targetWhIds || state.warehousesMeta.map((m) => m.id),
           revision: state.revision,
           updatedAt: state.updatedAt,
           updatedBy: state.updatedBy,
           serverTimeMs: nowMs,
           warehousesMeta: state.warehousesMeta,
-          warehouses: trimmed.warehouses,
-          auditLogsMeta: trimmed.auditLogsMeta,
+          warehouses: processed.warehouses,
+          auditLogsMeta: buildAuditLogsMetaMap(state.warehouses, returnedAuditCounts),
+          storageMode,
+        });
+        return;
+      }
+
+      if (effectiveRole === 'stockkeeper') {
+        const redacted = redactWarehousesAuditLogs(state.warehouses);
+        res.json({
+          changed: true,
+          mode: 'full',
+          revision: state.revision,
+          updatedAt: state.updatedAt,
+          updatedBy: state.updatedBy,
+          serverTimeMs: nowMs,
+          warehousesMeta: state.warehousesMeta,
+          warehouses: redacted.warehouses,
+          auditLogsMeta: redacted.auditLogsMeta,
           storageMode,
         });
         return;
@@ -2420,18 +2975,33 @@ export function createApp() {
       }
 
       const qParams = parsed.data;
-      const state = await readSharedWarehouseState();
-      const defaultWid = state.warehousesMeta[0]?.id || Object.keys(state.warehouses)[0] || 'gp1';
-      const warehouseId = qParams.warehouseId || defaultWid;
       const requestedFields = qParams.fields
         ? qParams.fields
             .split(',')
             .map((f) => f.trim())
             .filter((f) => STOCK_ACTIVE_FIELD_ALLOWLIST.has(f))
         : undefined;
+      const todayWibIso = todayServerWibISO(getNowMs());
+      const makeStockActiveEtag = (rev: number, wid: string) => {
+        const seed = `${rev}:d${todayWibIso}:${wid}:${qParams.page}:${qParams.limit}:${qParams.status}:${qParams.category}:${qParams.q}:${requestedFields?.join(',') || ''}`;
+        return `W/"stk-${crypto.createHash('sha1').update(seed).digest('hex').slice(0, 16)}"`;
+      };
 
-      const etagSeed = `${state.revision}:${warehouseId}:${qParams.page}:${qParams.limit}:${qParams.status}:${qParams.category}:${qParams.q}:${requestedFields?.join(',') || ''}`;
-      const etag = `W/"stk-${crypto.createHash('sha1').update(etagSeed).digest('hex').slice(0, 16)}"`;
+      const fastMeta = qParams.warehouseId ? await readSharedWarehouseMeta() : null;
+      if (fastMeta && qParams.warehouseId) {
+        const fastEtag = makeStockActiveEtag(fastMeta.revision, qParams.warehouseId);
+        res.setHeader('ETag', fastEtag);
+        res.setHeader('Cache-Control', 'private, no-cache');
+        if (String(req.headers['if-none-match'] || '').trim() === fastEtag) {
+          res.status(304).end();
+          return;
+        }
+      }
+
+      const state = await readSharedWarehouseState(Boolean(fastMeta));
+      const defaultWid = state.warehousesMeta[0]?.id || Object.keys(state.warehouses)[0] || 'gp1';
+      const warehouseId = qParams.warehouseId || defaultWid;
+      const etag = makeStockActiveEtag(state.revision, warehouseId);
       res.setHeader('ETag', etag);
       res.setHeader('Cache-Control', 'private, no-cache');
       if (String(req.headers['if-none-match'] || '').trim() === etag) {
@@ -2465,7 +3035,10 @@ export function createApp() {
   app.get(
     '/api/warehouse/all-stock',
     asyncHandler(async (req: Request, res: Response) => {
-      const authState = await getAppAuthSessionIfAllowed(req);
+      const [authState, secret] = await Promise.all([
+        getAppAuthSessionIfAllowed(req),
+        getSessionSecretAsync(),
+      ]);
       if (!authState.satisfied) {
         res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
         return;
@@ -2478,9 +3051,15 @@ export function createApp() {
       }
 
       const qParams = parsed.data;
-      const state = await readSharedWarehouseState();
-      const defaultWid = state.warehousesMeta[0]?.id || Object.keys(state.warehouses)[0] || 'gp1';
-      const warehouseId = qParams.warehouseId || defaultWid;
+      const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
+      const effectiveRole = resolveRequestRole(authState.session, pinSession);
+      if (qParams.scope === 'matrix' && effectiveRole !== 'super_admin') {
+        res.status(403).json({
+          error: 'Hanya Super Admin yang berhak mengakses ringkasan stok lintas seluruh gudang.',
+        });
+        return;
+      }
+
       const includeLocations = qParams.includeLocations === '1' || qParams.includeLocations === 'true';
       const requestedFields = qParams.fields
         ? qParams.fields
@@ -2488,9 +3067,28 @@ export function createApp() {
             .map((f) => f.trim())
             .filter((f) => ALL_STOCK_SKU_FIELD_ALLOWLIST.has(f))
         : undefined;
+      const todayWibIso = todayServerWibISO(getNowMs());
+      const makeAllStockEtag = (rev: number, wid: string) => {
+        const seed = `${rev}:d${todayWibIso}:${qParams.scope}:${qParams.scope === 'matrix' ? 'matrix' : wid}:${qParams.page}:${qParams.limit}:${qParams.status}:${qParams.sort}:${qParams.q}:${qParams.groupKey || ''}:${includeLocations ? 1 : 0}:${requestedFields?.join(',') || ''}`;
+        return `W/"ask-${crypto.createHash('sha1').update(seed).digest('hex').slice(0, 16)}"`;
+      };
 
-      const etagSeed = `${state.revision}:${qParams.scope}:${warehouseId}:${qParams.page}:${qParams.limit}:${qParams.status}:${qParams.sort}:${qParams.q}:${qParams.groupKey || ''}:${includeLocations ? 1 : 0}:${requestedFields?.join(',') || ''}`;
-      const etag = `W/"ask-${crypto.createHash('sha1').update(etagSeed).digest('hex').slice(0, 16)}"`;
+      const canFastMeta = Boolean(qParams.warehouseId || qParams.scope === 'matrix');
+      const fastMeta = canFastMeta ? await readSharedWarehouseMeta() : null;
+      if (fastMeta && canFastMeta) {
+        const fastEtag = makeAllStockEtag(fastMeta.revision, qParams.warehouseId || 'matrix');
+        res.setHeader('ETag', fastEtag);
+        res.setHeader('Cache-Control', 'private, no-cache');
+        if (String(req.headers['if-none-match'] || '').trim() === fastEtag) {
+          res.status(304).end();
+          return;
+        }
+      }
+
+      const state = await readSharedWarehouseState(Boolean(fastMeta));
+      const defaultWid = state.warehousesMeta[0]?.id || Object.keys(state.warehouses)[0] || 'gp1';
+      const warehouseId = qParams.warehouseId || defaultWid;
+      const etag = makeAllStockEtag(state.revision, warehouseId);
       res.setHeader('ETag', etag);
       res.setHeader('Cache-Control', 'private, no-cache');
       if (String(req.headers['if-none-match'] || '').trim() === etag) {
@@ -2614,9 +3212,21 @@ export function createApp() {
   app.get(
     '/api/warehouse/audit-logs',
     asyncHandler(async (req: Request, res: Response) => {
-      const authState = await getAppAuthSessionIfAllowed(req);
+      const [authState, secret] = await Promise.all([
+        getAppAuthSessionIfAllowed(req),
+        getSessionSecretAsync(),
+      ]);
       if (!authState.satisfied) {
         res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
+        return;
+      }
+
+      const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
+      const effectiveRole = resolveRequestRole(authState.session, pinSession);
+      if (effectiveRole === 'stockkeeper') {
+        res.status(403).json({
+          error: 'Hanya Admin dan Super Admin yang berhak mengakses Audit Trail.',
+        });
         return;
       }
 
@@ -2626,12 +3236,29 @@ export function createApp() {
         return;
       }
 
-      const state = await readSharedWarehouseState();
       const queryParams = parsed.data;
+      const nowMs = getNowMs();
+      const todayWibIso = todayServerWibISO(nowMs);
+      const makeAuditEtag = (rev: number, wid: string) => {
+        const seed = `${rev}:d${todayWibIso}:${wid}:${queryParams.offset}:${queryParams.limit}:${queryParams.module || ''}:${queryParams.action || ''}:${queryParams.actor || ''}:${queryParams.from || ''}:${queryParams.to || ''}:${queryParams.q || ''}`;
+        return `W/"aud-${crypto.createHash('sha1').update(seed).digest('hex').slice(0, 16)}"`;
+      };
+
+      const fastMeta = queryParams.warehouseId ? await readSharedWarehouseMeta() : null;
+      if (fastMeta && queryParams.warehouseId) {
+        const fastEtag = makeAuditEtag(fastMeta.revision, queryParams.warehouseId);
+        res.setHeader('ETag', fastEtag);
+        res.setHeader('Cache-Control', 'private, no-cache');
+        if (String(req.headers['if-none-match'] || '').trim() === fastEtag) {
+          res.status(304).end();
+          return;
+        }
+      }
+
+      const state = await readSharedWarehouseState(Boolean(fastMeta));
       const defaultWid = state.warehousesMeta[0]?.id || Object.keys(state.warehouses)[0] || 'gp1';
       const warehouseId = queryParams.warehouseId || defaultWid;
-      const etagSeed = `${state.revision}:${warehouseId}:${queryParams.offset}:${queryParams.limit}:${queryParams.module || ''}:${queryParams.action || ''}:${queryParams.actor || ''}:${queryParams.from || ''}:${queryParams.to || ''}:${queryParams.q || ''}`;
-      const etag = `W/"aud-${crypto.createHash('sha1').update(etagSeed).digest('hex').slice(0, 16)}"`;
+      const etag = makeAuditEtag(state.revision, warehouseId);
       res.setHeader('ETag', etag);
       res.setHeader('Cache-Control', 'private, no-cache');
       if (String(req.headers['if-none-match'] || '').trim() === etag) {
@@ -2641,13 +3268,9 @@ export function createApp() {
 
       const wh = isPlainObject(state.warehouses[warehouseId]) ? state.warehouses[warehouseId] : {};
       const rawLogs = Array.isArray(wh.auditLogs) ? (wh.auditLogs as unknown[]).filter(isPlainObject) : [];
-      const allSorted = rawLogs.slice().sort((a, b) => {
-        const am = typeof a.timestamp_ms === 'number' ? a.timestamp_ms : 0;
-        const bm = typeof b.timestamp_ms === 'number' ? b.timestamp_ms : 0;
-        return bm - am;
-      });
+      const allSorted = rawLogs.slice().sort((a, b) => getAuditEntryMs(b) - getAuditEntryMs(a));
 
-      const todayWib = formatServerWibDateTime(Date.now()).slice(0, 10);
+      const todayWib = formatServerWibDateTime(nowMs).slice(0, 10);
       const moduleSet = new Set<string>();
       const actionSet = new Set<string>();
       const actorSet = new Set<string>();
@@ -2711,14 +3334,198 @@ export function createApp() {
     })
   );
 
+  async function buildConflictResponsePayload(
+    latestState: SharedWarehouseState,
+    baseRevision: number,
+    effectiveRole: AppAuthRole,
+    storageMode: StorageMode
+  ): Promise<Record<string, unknown>> {
+    if (baseRevision > 0 && baseRevision < latestState.revision) {
+      const deltas = await readWarehouseDeltas();
+      const sequence = collectContiguousDeltas(deltas, baseRevision, latestState.revision);
+      if (sequence && sequence.length > 0) {
+        let mergedDelta = mergeSnapshotDeltas(sequence);
+        if (effectiveRole === 'stockkeeper' && mergedDelta.warehouses) {
+          const cleanedWhs: Record<string, typeof mergedDelta.warehouses[string]> = {};
+          for (const [wid, wp] of Object.entries(mergedDelta.warehouses)) {
+            if (wp.collections && 'auditLogs' in wp.collections) {
+              const { auditLogs: _omitted, ...restCols } = wp.collections;
+              const nextWp = { ...wp, collections: restCols };
+              if (Object.keys(restCols).length === 0) delete nextWp.collections;
+              cleanedWhs[wid] = nextWp;
+            } else {
+              cleanedWhs[wid] = wp;
+            }
+          }
+          mergedDelta = { ...mergedDelta, warehouses: cleanedWhs };
+        }
+        return {
+          conflict: true,
+          mode: 'delta',
+          error: 'Data gudang telah diperbarui oleh pengguna lain.',
+          baseRevision,
+          revision: latestState.revision,
+          updatedAt: latestState.updatedAt,
+          updatedBy: latestState.updatedBy,
+          warehousesMeta: latestState.warehousesMeta,
+          auditLogsMeta: buildAuditLogsMetaMap(latestState.warehouses),
+          delta: mergedDelta,
+          storageMode,
+        };
+      }
+    }
+    const processedLatest =
+      effectiveRole === 'stockkeeper'
+        ? redactWarehousesAuditLogs(latestState.warehouses)
+        : trimAuditLogsInWarehouses(latestState.warehouses, 80);
+    return {
+      conflict: true,
+      mode: 'full',
+      error: 'Data gudang telah diperbarui oleh pengguna lain.',
+      latest: {
+        ...latestState,
+        warehouses: processedLatest.warehouses,
+        auditLogsMeta: processedLatest.auditLogsMeta,
+      },
+      storageMode,
+    };
+  }
+
+  function prepareNextStateAndDelta(
+    currentState: SharedWarehouseState,
+    bodyData: z.infer<typeof saveWarehouseStateBodySchema>,
+    effectiveRole: AppAuthRole,
+    actorEmail: string,
+    nowMs: number
+  ):
+    | { ok: false; status: number; error: string }
+    | { ok: true; noop: true }
+    | { ok: true; noop: false; nextState: SharedWarehouseState; deltaEntry: DeltaLogEntry } {
+    if (bodyData.mode === 'delta') {
+      const incomingDelta = bodyData.delta as WarehouseSnapshotDelta;
+      const authCheck = authorizeWarehouseDelta(effectiveRole, currentState, incomingDelta, Boolean(bodyData.forceOverwrite));
+      if ('error' in authCheck) {
+        return { ok: false, status: authCheck.status, error: authCheck.error };
+      }
+
+      const isEmptyIncomingDelta =
+        !incomingDelta.warehousesMeta &&
+        (!incomingDelta.removedWarehouses || incomingDelta.removedWarehouses.length === 0) &&
+        Object.keys(incomingDelta.warehouses || {}).length === 0;
+      if (isEmptyIncomingDelta) {
+        return { ok: true, noop: true };
+      }
+
+      const applied = applyWarehouseDelta(
+        currentState.warehousesMeta,
+        currentState.warehouses || {},
+        incomingDelta
+      );
+      if (!applied.warehousesMeta.length) {
+        return { ok: false, status: 400, error: 'Daftar gudang tidak boleh kosong pada sinkronisasi delta.' };
+      }
+      const stampedWarehouses = stampServerWarehouseState(
+        currentState.warehouses || {},
+        applied.warehouses,
+        actorEmail,
+        nowMs,
+        applied.touchedWarehouseIds
+      );
+      const nextState: SharedWarehouseState = {
+        revision: currentState.revision + 1,
+        updatedAt: nowMs,
+        updatedBy: actorEmail,
+        warehousesMeta: applied.warehousesMeta,
+        warehouses: stampedWarehouses,
+      };
+      const deltaForClients = computeSnapshotDelta(
+        currentState.warehousesMeta,
+        currentState.warehouses || {},
+        nextState.warehousesMeta,
+        nextState.warehouses,
+        { preserveAuditLogs: false }
+      );
+      if (!deltaForClients) {
+        return { ok: true, noop: true };
+      }
+      return {
+        ok: true,
+        noop: false,
+        nextState,
+        deltaEntry: {
+          revision: nextState.revision,
+          updatedAt: nextState.updatedAt,
+          updatedBy: nextState.updatedBy,
+          delta: deltaForClients,
+        },
+      };
+    }
+
+    const fullDiff = computeSnapshotDelta(
+      currentState.warehousesMeta,
+      currentState.warehouses || {},
+      bodyData.warehousesMeta,
+      bodyData.warehouses,
+      { preserveAuditLogs: true }
+    );
+    const authCheck = authorizeWarehouseDelta(effectiveRole, currentState, fullDiff, Boolean(bodyData.forceOverwrite));
+    if ('error' in authCheck) {
+      return { ok: false, status: authCheck.status, error: authCheck.error };
+    }
+    if (!fullDiff) {
+      return { ok: true, noop: true };
+    }
+
+    const stampedWarehouses = stampServerWarehouseState(
+      currentState.warehouses || {},
+      bodyData.warehouses,
+      actorEmail,
+      nowMs
+    );
+    const nextState: SharedWarehouseState = {
+      revision: currentState.revision + 1,
+      updatedAt: nowMs,
+      updatedBy: actorEmail,
+      warehousesMeta: bodyData.warehousesMeta,
+      warehouses: stampedWarehouses,
+    };
+    const deltaForClients = computeSnapshotDelta(
+      currentState.warehousesMeta,
+      currentState.warehouses || {},
+      nextState.warehousesMeta,
+      nextState.warehouses,
+      { preserveAuditLogs: false }
+    );
+    if (!deltaForClients) {
+      return { ok: true, noop: true };
+    }
+    return {
+      ok: true,
+      noop: false,
+      nextState,
+      deltaEntry: {
+        revision: nextState.revision,
+        updatedAt: nextState.updatedAt,
+        updatedBy: nextState.updatedBy,
+        delta: deltaForClients,
+      },
+    };
+  }
+
   app.put(
     '/api/warehouse/state',
     asyncHandler(async (req: Request, res: Response) => {
-      const authState = await getAppAuthSessionIfAllowed(req);
+      const [authState, secret] = await Promise.all([
+        getAppAuthSessionIfAllowed(req),
+        getSessionSecretAsync(),
+      ]);
       if (!authState.satisfied) {
         res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
         return;
       }
+
+      const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
+      const effectiveRole = resolveRequestRole(authState.session, pinSession);
 
       const parsed = saveWarehouseStateBodySchema.safeParse(req.body);
       if (!parsed.success) {
@@ -2728,120 +3535,187 @@ export function createApp() {
         return;
       }
 
-      const storageMode = getStorageMode();
-      const currentState = await readSharedWarehouseState();
       const bodyData = parsed.data;
       const baseRevision = bodyData.baseRevision;
       const forceOverwrite = Boolean(bodyData.forceOverwrite);
+      const storageMode = getStorageMode();
+      const actorEmail = authState.session?.sub || 'operator';
+      const nowMs = getNowMs();
 
-      if (!forceOverwrite && currentState.revision > 0 && baseRevision < currentState.revision) {
-        const trimmedLatest = trimAuditLogsInWarehouses(currentState.warehouses, 80);
-        res.status(409).json({
-          conflict: true,
-          error: 'Data gudang telah diperbarui oleh pengguna lain.',
-          latest: {
-            ...currentState,
-            warehouses: trimmedLatest.warehouses,
-            auditLogsMeta: trimmedLatest.auditLogsMeta,
-          },
+      if (forceOverwrite && effectiveRole !== 'super_admin') {
+        res.status(403).json({
+          error: 'Hanya Super Admin yang berhak melakukan force overwrite data gudang.',
+        });
+        return;
+      }
+
+      if (isStrictProductionMode() && !hasPostgresConfig() && !getKvConfig()) {
+        res.status(503).json({
+          error: 'Konfigurasi penyimpanan production (PostgreSQL) belum tersedia.',
+        });
+        return;
+      }
+
+      if (hasPostgresConfig()) {
+        const preState = await readSharedWarehouseState();
+        if (bodyData.mode === 'delta') {
+          const preAuth = authorizeWarehouseDelta(
+            effectiveRole,
+            preState,
+            bodyData.delta as WarehouseSnapshotDelta,
+            forceOverwrite
+          );
+          if ('error' in preAuth) {
+            res.status(preAuth.status).json({ error: preAuth.error });
+            return;
+          }
+        }
+        if (!forceOverwrite && preState.revision > 0 && baseRevision < preState.revision) {
+          const conflictBody = await buildConflictResponsePayload(preState, baseRevision, effectiveRole, storageMode);
+          res.status(409).json(conflictBody);
+          return;
+        }
+        let prepError: { status: number; error: string } | null = null;
+        const casOutcome = await pgCasWarehouseStateWithDelta<SharedWarehouseState, DeltaLogEntry>(
+          'sgp:warehouse:state',
+          'sgp:warehouse:deltas',
+          baseRevision,
+          forceOverwrite,
+          (lockedRaw) => {
+            const lockedState = sanitizeWarehouseState(lockedRaw);
+            const prep = prepareNextStateAndDelta(lockedState, bodyData, effectiveRole, actorEmail, nowMs);
+            if ('error' in prep) {
+              prepError = { status: prep.status, error: prep.error };
+              return { conflict: true };
+            }
+            if (!('nextState' in prep)) {
+              return { noop: true };
+            }
+            return {
+              nextState: prep.nextState,
+              deltaEntry: prep.deltaEntry,
+              maxDeltaEntries: MAX_DELTA_LOG_ENTRIES,
+            };
+          }
+        );
+
+        if (prepError) {
+          const errVal = prepError as { status: number; error: string };
+          res.status(errVal.status).json({ error: errVal.error });
+          return;
+        }
+
+        if (casOutcome.conflict) {
+          const latestState = sanitizeWarehouseState(casOutcome.latestState || (await readSharedWarehouseState(true)));
+          memoryWarehouseState = latestState;
+          const conflictBody = await buildConflictResponsePayload(latestState, baseRevision, effectiveRole, storageMode);
+          res.status(409).json(conflictBody);
+          return;
+        }
+
+        if (!casOutcome.ok) {
+          throw new AppHttpError(503, 'Gagal menyimpan data gudang secara atomik ke PostgreSQL.');
+        }
+
+        if (casOutcome.noop || !casOutcome.nextState) {
+          const unchanged = sanitizeWarehouseState(casOutcome.latestState || preState);
+          res.json({
+            ok: true,
+            noop: true,
+            revision: unchanged.revision,
+            updatedAt: unchanged.updatedAt,
+            updatedBy: unchanged.updatedBy,
+            serverTimeMs: nowMs,
+            storageMode,
+          });
+          return;
+        }
+
+        memoryWarehouseState = casOutcome.nextState;
+        invalidateServerStockIndexCache();
+        res.json({
+          ok: true,
+          revision: casOutcome.nextState.revision,
+          updatedAt: casOutcome.nextState.updatedAt,
+          updatedBy: casOutcome.nextState.updatedBy,
+          serverTimeMs: nowMs,
           storageMode,
         });
         return;
       }
 
-      const actorEmail = authState.session?.sub || 'operator';
-      const nowMs = Date.now();
-      let nextMeta: WarehouseMetaRecord[];
-      let stampedWarehouses: Record<string, Record<string, unknown>>;
-
-      if (bodyData.mode === 'delta') {
-        const applied = applyWarehouseDelta(
-          currentState.warehousesMeta,
-          currentState.warehouses || {},
-          bodyData.delta as WarehouseSnapshotDelta
-        );
-        if (!applied.warehousesMeta.length) {
-          res.status(400).json({ error: 'Daftar gudang tidak boleh kosong pada sinkronisasi delta.' });
-          return;
+      const serializedResult = await runWarehouseMutationSerialized(async () => {
+        const currentState = await readSharedWarehouseState();
+        if (bodyData.mode === 'delta') {
+          const preAuth = authorizeWarehouseDelta(
+            effectiveRole,
+            currentState,
+            bodyData.delta as WarehouseSnapshotDelta,
+            forceOverwrite
+          );
+          if ('error' in preAuth) {
+            return { status: preAuth.status, body: { error: preAuth.error } };
+          }
         }
-        nextMeta = applied.warehousesMeta;
-        stampedWarehouses = stampServerWarehouseState(
-          currentState.warehouses || {},
-          applied.warehouses,
-          actorEmail,
-          nowMs,
-          applied.touchedWarehouseIds
-        );
-      } else {
-        nextMeta = bodyData.warehousesMeta;
-        stampedWarehouses = stampServerWarehouseState(
-          currentState.warehouses || {},
-          bodyData.warehouses,
-          actorEmail,
-          nowMs
-        );
-      }
-
-      const nextState: SharedWarehouseState = {
-        revision: currentState.revision + 1,
-        updatedAt: nowMs,
-        updatedBy: actorEmail,
-        warehousesMeta: nextMeta,
-        warehouses: stampedWarehouses,
-      };
-
-      if (!forceOverwrite && hasPostgresConfig()) {
-        const cas = await writeSharedWarehouseStateCas(currentState.revision, nextState);
-        if (cas.conflict) {
-          const latestState = await readSharedWarehouseState();
-          const trimmedLatest = trimAuditLogsInWarehouses(latestState.warehouses, 80);
-          res.status(409).json({
-            conflict: true,
-            error: 'Data gudang telah diperbarui oleh pengguna lain.',
-            latest: {
-              ...latestState,
-              warehouses: trimmedLatest.warehouses,
-              auditLogsMeta: trimmedLatest.auditLogsMeta,
+        if (!forceOverwrite && currentState.revision > 0 && baseRevision < currentState.revision) {
+          const conflictBody = await buildConflictResponsePayload(currentState, baseRevision, effectiveRole, storageMode);
+          return { status: 409, body: conflictBody };
+        }
+        const prep = prepareNextStateAndDelta(currentState, bodyData, effectiveRole, actorEmail, nowMs);
+        if ('error' in prep) {
+          return { status: prep.status, body: { error: prep.error } };
+        }
+        if (!('nextState' in prep)) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              noop: true,
+              revision: currentState.revision,
+              updatedAt: currentState.updatedAt,
+              updatedBy: currentState.updatedBy,
+              serverTimeMs: nowMs,
+              storageMode,
             },
-            storageMode,
-          });
-          return;
+          };
         }
-      } else {
-        await writeSharedWarehouseState(nextState);
-      }
-
-      const deltaForClients = computeSnapshotDelta(
-        currentState.warehousesMeta,
-        currentState.warehouses || {},
-        nextState.warehousesMeta,
-        nextState.warehouses,
-        { preserveAuditLogs: false }
-      );
-      await appendWarehouseDelta({
-        revision: nextState.revision,
-        updatedAt: nextState.updatedAt,
-        updatedBy: nextState.updatedBy,
-        delta: deltaForClients || {},
+        await writeSharedWarehouseState(prep.nextState);
+        await appendWarehouseDeltaUnsafe(prep.deltaEntry);
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            revision: prep.nextState.revision,
+            updatedAt: prep.nextState.updatedAt,
+            updatedBy: prep.nextState.updatedBy,
+            serverTimeMs: nowMs,
+            storageMode,
+          },
+        };
       });
 
-      res.json({
-        ok: true,
-        revision: nextState.revision,
-        updatedAt: nextState.updatedAt,
-        updatedBy: nextState.updatedBy,
-        serverTimeMs: nowMs,
-        storageMode,
-      });
+      res.status(serializedResult.status).json(serializedResult.body);
     })
   );
 
   app.post(
     '/api/cycle-count/csv',
     asyncHandler(async (req: Request, res: Response) => {
-      const authState = await getAppAuthSessionIfAllowed(req);
+      const [authState, secret] = await Promise.all([
+        getAppAuthSessionIfAllowed(req),
+        getSessionSecretAsync(),
+      ]);
       if (!authState.satisfied) {
         res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
+        return;
+      }
+
+      const pinSession = verifySessionToken(extractPinToken(req), secret, authState.session?.sub);
+      const effectiveRole = resolveRequestRole(authState.session, pinSession);
+      if (effectiveRole !== 'super_admin') {
+        res.status(403).json({
+          error: 'Hanya Super Admin yang berhak mengunduh laporan CSV Cycle Count.',
+        });
         return;
       }
 
@@ -2895,10 +3769,18 @@ export function createApp() {
   );
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    const message = err instanceof Error ? err.message : 'Terjadi kesalahan internal server.';
-    if (!res.headersSent) {
-      res.status(500).json({ error: message });
+    if (res.headersSent) return;
+    if (err instanceof AppHttpError) {
+      res.status(err.status).json({ error: err.message });
+      return;
     }
+    const maybeParseErr = err as { type?: string; status?: number } | null;
+    if (maybeParseErr && maybeParseErr.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Format JSON permintaan tidak valid.' });
+      return;
+    }
+    console.error('Unhandled API error:', err instanceof Error ? err.message : 'unknown');
+    res.status(500).json({ error: 'Terjadi kesalahan internal server.' });
   });
 
   return app;

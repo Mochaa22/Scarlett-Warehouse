@@ -2,7 +2,7 @@ import { clearSoftDeleteMetadata, filterActiveRecords, formatLegacyOrWibTimestam
 import { buildSampleData, isLocalDevEnvironment } from '../core/seedData.ts';
 import { addSupplierToWarehouse, getAllSuppliers, isDefaultSupplier, normalizeSupplierName, removeSupplierFromWarehouse } from '../core/suratJalan.ts';
 import { computeWarehouseAnalysis } from '../core/stockEngine.ts';
-import { curData, defaultWhData, deleteWarehouseStorage, getWhMeta, readWarehouseData, saveRegistry, writeWarehouseData } from '../core/warehouseRegistry.ts';
+import { curData, defaultWhData, deleteWarehouseStorage, getWhMeta, hydrateAllWarehousesIfNeeded, readWarehouseData, saveRegistry, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { exportAllDatabaseExcel, importWorkbookToActive, parseDelimitedLines } from '../services/xlsxService.ts';
 import { ROLE_LABELS, appState, renderApp } from '../state/store.ts';
 import { connectGoogleCloudSync, disconnectGoogleCloudSync, logoutAppSession } from '../ui/authGate.ts';
@@ -13,6 +13,9 @@ import { byId, targetEl } from '../utils/dom.ts';
 
 // === HALAMAN 11: KELOLA GUDANG ===
 export function renderKelolaGudang(root) {
+  if (appState.sharedSyncState.partialWarehouses) {
+    void hydrateAllWarehousesIfNeeded();
+  }
   var whStats = appState.W.list.map(function (w) {
     var wd = readWarehouseData(w.id);
     var wa = computeWarehouseAnalysis(wd);

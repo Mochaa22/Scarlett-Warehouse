@@ -21,6 +21,7 @@ import {
 } from './rbac.ts';
 import { esc } from '../utils/format.ts';
 import { byId } from '../utils/dom.ts';
+import { clearAllClientCaches } from '../../cloudBridge.ts';
 
 function formatFirebaseAuthError(err: unknown): string {
   const code = String((err as { code?: string })?.code || '');
@@ -65,9 +66,17 @@ export function setAuthUnlockedState(unlocked: boolean, email?: string | null, r
   var logoutBtn = byId('app-logout-btn');
 
   if (unlocked) {
-    appState.appAuthEmail = String(email || '').trim().toLowerCase();
+    var nextEmail = String(email || '').trim().toLowerCase();
+    var accountSwitched = Boolean(prevEmail && nextEmail && prevEmail !== nextEmail);
+    if (accountSwitched) {
+      stopSharedSyncLoop(true);
+      clearAllClientCaches();
+      persistPinSession('', null);
+      appState.rolePreviewOverride = '';
+    }
+    appState.appAuthEmail = nextEmail;
     appState.appAuthSessionRole = normalizeAppRole(role || 'stockkeeper');
-    if (appState.appAuthEmail && (!appState.W.user || appState.W.user === 'Admin Gudang')) {
+    if (appState.appAuthEmail && (!appState.W.user || appState.W.user === 'Admin Gudang' || accountSwitched)) {
       appState.W.user = appState.appAuthEmail;
       saveRegistry();
     }
@@ -76,7 +85,7 @@ export function setAuthUnlockedState(unlocked: boolean, email?: string | null, r
     if (syncBtn) syncBtn.style.display = '';
     updateSyncButtonUI();
     var allowed = getAllowedTabsForRole(getEffectiveRole());
-    if ((options && options.freshLogin) || allowed.indexOf(appState.currentTab) < 0) {
+    if ((options && options.freshLogin) || accountSwitched || allowed.indexOf(appState.currentTab) < 0) {
       appState.currentTab = defaultTabForRole(getEffectiveRole());
     }
     try {
@@ -88,7 +97,7 @@ export function setAuthUnlockedState(unlocked: boolean, email?: string | null, r
         'warn'
       );
     }
-    if (!wasUnlocked || prevEmail !== appState.appAuthEmail || (hasFirebaseUser && prevSyncMode !== 'firestore')) {
+    if (!wasUnlocked || accountSwitched || (hasFirebaseUser && prevSyncMode !== 'firestore')) {
       if (!(options && options.skipRemoteCheck)) {
         void refreshPinStatus();
       }
@@ -96,6 +105,7 @@ export function setAuthUnlockedState(unlocked: boolean, email?: string | null, r
     }
   } else {
     stopSharedSyncLoop(Boolean(options && options.clearSyncState));
+    clearAllClientCaches();
     persistAppAuthToken('');
     persistPinSession('', null);
     appState.appAuthEmail = '';
@@ -123,7 +133,8 @@ export async function logoutAppSession(): Promise<void> {
   } catch {
     // ignore logout error
   }
-  setAuthUnlockedState(false, null, null, { clearSyncState: false });
+  clearAllClientCaches();
+  setAuthUnlockedState(false, null, null, { clearSyncState: !appState.sharedSyncState.pending });
   showToast('Anda telah keluar dari aplikasi.', 'info');
 }
 
@@ -203,6 +214,25 @@ export function renderLoginScreen(errorText?: string) {
   }
 
   if (!st.configured) {
+    if (st.productionEnvReady === false && Array.isArray(st.missingEnvVars) && st.missingEnvVars.length > 0) {
+      body.innerHTML =
+        '<div class="login-form-head">' +
+        '<h1 class="login-form-title">Konfigurasi Server Diperlukan</h1>' +
+        '<p class="login-form-desc">Pendaftaran awal dinonaktifkan di mode production.</p>' +
+        '</div>' +
+        errBanner +
+        '<div class="inline-alert err" style="margin-bottom:14px">Lengkapi environment variable berikut di Vercel sebelum membuka aplikasi: <strong>' +
+        esc(st.missingEnvVars.join(', ')) +
+        '</strong></div>' +
+        '<button type="button" class="btn btn-primary login-submit-cta" id="auth-retry-env-btn">Periksa Ulang</button>';
+      var retryEnvBtn = byId('auth-retry-env-btn');
+      if (retryEnvBtn) {
+        retryEnvBtn.addEventListener('click', function () {
+          void syncAppAuthStatus(false);
+        });
+      }
+      return;
+    }
     body.innerHTML =
       '<div class="login-form-head">' +
       '<h1 class="login-form-title">Buat Akun Login</h1>' +
@@ -375,6 +405,8 @@ export async function syncAppAuthStatus(preserveError?: boolean) {
       configured: Boolean(res.configured),
       envManaged: Boolean(res.envManaged),
       authenticated: Boolean(res.authenticated),
+      productionEnvReady: res.productionEnvReady !== false,
+      missingEnvVars: Array.isArray(res.missingEnvVars) ? res.missingEnvVars : [],
     };
     if (res.token) {
       persistAppAuthToken(res.token, res.rememberDevice);

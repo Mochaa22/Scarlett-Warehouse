@@ -14,7 +14,7 @@ import {
 import { computeCycleSessionMetrics, getMasukInboundMatch, isMasukAncanthoDone } from '../core/cycleCountEngine.ts';
 import { normalizeSuratJalanRecord } from '../core/suratJalan.ts';
 import { computeWarehouseAnalysis, findMasterByBarcode, validateKeluarItem } from '../core/stockEngine.ts';
-import { curData, getWhMeta, readWarehouseData, writeWarehouseData } from '../core/warehouseRegistry.ts';
+import { curData, getWhMeta, hydrateAllWarehousesIfNeeded, readWarehouseData, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { appState, renderApp } from '../state/store.ts';
 import { showToast } from '../ui/feedback.ts';
 import { getEffectiveRole, getSelectableWarehouses } from '../ui/rbac.ts';
@@ -530,10 +530,14 @@ export function appendNeatSheet(wb, usedNames, rawName, headers, rows) {
   XLSX.utils.book_append_sheet(wb, makeNeatWorksheet(headers, rows), name);
 }
 
-export function exportAllDatabaseExcel() {
+export async function exportAllDatabaseExcel() {
   if (typeof XLSX === 'undefined') {
     showToast('Pustaka Excel (SheetJS) belum termuat. Periksa koneksi lalu muat ulang halaman.', 'err');
     return;
+  }
+  if (appState.sharedSyncState.partialWarehouses) {
+    showToast('Memuat seluruh data gudang sebelum ekspor…', 'info');
+    await hydrateAllWarehousesIfNeeded();
   }
   var role = getEffectiveRole();
   var whList = (role === 'admin' || role === 'super_admin') ? appState.W.list.slice() : getSelectableWarehouses(role);
@@ -806,21 +810,23 @@ export function exportAllDatabaseExcel() {
       ]);
     });
 
-    (d.auditLogs || []).forEach(function (al) {
-      auditLogRows.push([
-        whName,
-        al.timestamp_wib || '',
-        al.module || '',
-        al.action || '',
-        al.actor || '',
-        al.role || '',
-        al.entityLabel || '',
-        al.summary || '',
-        al.source || 'client',
-        al.before ? JSON.stringify(al.before) : '',
-        al.after ? JSON.stringify(al.after) : ''
-      ]);
-    });
+    if (role === 'admin' || role === 'super_admin') {
+      (d.auditLogs || []).forEach(function (al) {
+        auditLogRows.push([
+          whName,
+          al.timestamp_wib || '',
+          al.module || '',
+          al.action || '',
+          al.actor || '',
+          al.role || '',
+          al.entityLabel || '',
+          al.summary || '',
+          al.source || 'client',
+          al.before ? JSON.stringify(al.before) : '',
+          al.after ? JSON.stringify(al.after) : ''
+        ]);
+      });
+    }
   });
 
   var wb = XLSX.utils.book_new();
@@ -881,13 +887,16 @@ export function exportAllDatabaseExcel() {
     'Barcode', 'SKU', 'Nama Barang', 'Expired Date', 'Total Qty', 'Dibuat Oleh', 'Terakhir Diubah (WIB)', 'Diubah Oleh'
   ], inboundRows);
 
-  appendNeatSheet(wb, usedNames, 'Riwayat Aktivitas', [
-    'Nama Gudang', 'Waktu (WIB)', 'Modul', 'Aksi', 'Actor', 'Role', 'Objek / Label', 'Ringkasan', 'Sumber', 'Sebelum', 'Sesudah'
-  ], auditLogRows);
+  if (role === 'admin' || role === 'super_admin') {
+    appendNeatSheet(wb, usedNames, 'Riwayat Aktivitas', [
+      'Nama Gudang', 'Waktu (WIB)', 'Modul', 'Aksi', 'Actor', 'Role', 'Objek / Label', 'Ringkasan', 'Sumber', 'Sebelum', 'Sesudah'
+    ], auditLogRows);
+  }
 
   var filename = 'Scarlett-Warehouse-Database-' + todayISO() + '.xlsx';
   XLSX.writeFile(wb, filename);
-  showToast('Database Excel (.xlsx) diunduh: ' + whList.length + ' gudang, 13 sheet rapi', 'ok');
+  var sheetLabel = (role === 'admin' || role === 'super_admin') ? '13 sheet rapi' : '12 sheet rapi';
+  showToast('Database Excel (.xlsx) diunduh: ' + whList.length + ' gudang, ' + sheetLabel, 'ok');
 }
 
 function buildMasukExcelRows(whName: string, rows: any[], matchFn?: (r: any) => any) {

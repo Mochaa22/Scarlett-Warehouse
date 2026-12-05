@@ -9,8 +9,10 @@ import {
 import { getWhMeta, writeWarehouseData } from '../core/warehouseRegistry.ts';
 import { appState, renderApp } from '../state/store.ts';
 import { confirmDialog, openCopyTSV, showToast } from '../ui/feedback.ts';
+import { getEffectiveRole } from '../ui/rbac.ts';
 import { byId } from '../utils/dom.ts';
 import { esc, fmtNum, normBarcode, normLoc, normSku } from '../utils/format.ts';
+import { registerUiCacheClearer } from '../../cloudBridge.ts';
 
 interface CachedAuditPage {
   totalAll: number;
@@ -27,6 +29,12 @@ interface CachedAuditPage {
 
 const serverAuditPageCache = new Map<string, CachedAuditPage>();
 const AUDIT_PAGE_SIZE = 150;
+
+export function clearAuditViewCaches(): void {
+  serverAuditPageCache.clear();
+}
+
+registerUiCacheClearer(clearAuditViewCaches);
 
 function actionBadgeClass(action: string): string {
   const a = String(action || '').toUpperCase();
@@ -291,6 +299,7 @@ export function renderAuditTrail(root: HTMLElement, d: any, _an: any): void {
   const todayWib = formatWibDate(Date.now());
   const serverTotalMeta = appState.sharedSyncState.auditLogsMeta?.[wid]?.total || 0;
   const canUseServerPagination =
+    getEffectiveRole() !== 'stockkeeper' &&
     appState.sharedSyncState.storageMode !== 'firestore' &&
     Boolean(window.__sgpCloud?.warehouse?.getAuditLogs) &&
     rev > 0;

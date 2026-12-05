@@ -173,7 +173,6 @@ export function applyCollectionPatch(
   }
 
   if (collectionKey === 'auditLogs') {
-    // New audit logs go to front (newest first)
     const newAudit: unknown[] = [];
     for (const [k, item] of upsertMap.entries()) {
       if (!placed.has(k)) {
@@ -181,7 +180,15 @@ export function applyCollectionPatch(
         placed.add(k);
       }
     }
-    return newAudit.concat(out).slice(0, 1500);
+    const combined = newAudit.concat(out);
+    const indexed = combined.map((item, idx) => ({ item, idx }));
+    indexed.sort((a, b) => {
+      const am = isPlainObject(a.item) && typeof a.item.timestamp_ms === 'number' ? a.item.timestamp_ms : 0;
+      const bm = isPlainObject(b.item) && typeof b.item.timestamp_ms === 'number' ? b.item.timestamp_ms : 0;
+      if (bm !== am) return bm - am;
+      return a.idx - b.idx;
+    });
+    return indexed.slice(0, 1500).map((x) => x.item);
   }
 
   for (const [k, item] of upsertMap.entries()) {
@@ -476,18 +483,21 @@ export function trimAuditLogsInWarehouses(
 
   for (const [wid, rawWh] of Object.entries(warehouses || {})) {
     const wh = isPlainObject(rawWh) ? { ...rawWh } : {};
-    const logs = Array.isArray(wh.auditLogs) ? wh.auditLogs : [];
-    const total = logs.length;
+    const rawLogs = Array.isArray(wh.auditLogs) ? wh.auditLogs : [];
+    const total = rawLogs.length;
+    const sorted = rawLogs
+      .map((item, idx) => ({
+        item,
+        idx,
+        ms: isPlainObject(item) && typeof item.timestamp_ms === 'number' ? item.timestamp_ms : 0,
+      }))
+      .sort((a, b) => (b.ms !== a.ms ? b.ms - a.ms : a.idx - b.idx))
+      .map((x) => x.item);
     if (total > keepRecent) {
-      // Audit logs can be newest-first or oldest-first depending on source; sort descending by timestamp_ms if available
-      const sorted = logs.slice().sort((a, b) => {
-        const am = isPlainObject(a) && typeof a.timestamp_ms === 'number' ? a.timestamp_ms : 0;
-        const bm = isPlainObject(b) && typeof b.timestamp_ms === 'number' ? b.timestamp_ms : 0;
-        return bm - am;
-      });
       wh.auditLogs = sorted.slice(0, keepRecent);
       auditLogsMeta[wid] = { total, returned: keepRecent };
     } else {
+      wh.auditLogs = sorted;
       auditLogsMeta[wid] = { total, returned: total };
     }
     out[wid] = wh;

@@ -5,11 +5,17 @@ import { esc } from '../utils/format.ts';
 import { byId } from '../utils/dom.ts';
 
 export function waitForCloudBridge(maxWaitMs = 2000): Promise<any> {
-  if (window.__sgpCloud) return Promise.resolve(window.__sgpCloud);
+  if (window.__sgpCloud) {
+    window.__sgpCloud.setPinTokenProvider?.(() => appState.pinSessionToken || null);
+    return Promise.resolve(window.__sgpCloud);
+  }
   const deadline = Date.now() + maxWaitMs;
   return new Promise((resolve) => {
     const check = () => {
       if (window.__sgpCloud || Date.now() >= deadline) {
+        if (window.__sgpCloud) {
+          window.__sgpCloud.setPinTokenProvider?.(() => appState.pinSessionToken || null);
+        }
         resolve(window.__sgpCloud || null);
       } else {
         setTimeout(check, 50);
@@ -34,6 +40,8 @@ export function persistPinSession(tok?: string | null, role?: string | null) {
   appState.pinSessionRole = (role === 'admin' || role === 'super_admin') ? role : null;
   sessionSetRaw(PIN_TOKEN_KEY, '');
   sessionSetRaw(PIN_ROLE_KEY, '');
+  window.__sgpCloud?.setPinTokenProvider?.(() => appState.pinSessionToken || null);
+  window.__sgpCloud?.warehouse?.invalidateQueryCaches?.();
 }
 
 export function normalizeAppRole(r) {
