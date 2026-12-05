@@ -8,11 +8,27 @@ import {
   applyWarehouseDelta,
   computeSnapshotDelta,
   mergeSnapshotDeltas,
+  stableStringify,
   trimAuditLogsInWarehouses,
   type DeltaLogEntry,
   type WarehouseSnapshotDelta,
 } from './_delta.js';
-import { getPostgresFallbackSeed, hasPostgresConfig, pgCasWarehouseState, pgGetJson, pgSetJson, pgSetNxJson } from './_postgres.js';
+import {
+  getPostgresFallbackSeed,
+  hasPostgresConfig,
+  pgCasWarehouseState,
+  pgGetJson,
+  pgGetWarehouseMeta,
+  pgSetJson,
+  pgSetNxJson,
+} from './_postgres.js';
+import {
+  getOrComputeWarehouseStockIndex,
+  invalidateServerStockIndexCache,
+  queryAllStockSkuPage,
+  queryAllWarehousesMatrixPage,
+  queryStockActivePage,
+} from './_stockEngine.js';
 
 type AppRole = 'admin' | 'super_admin';
 type AppAuthRole = 'stockkeeper' | AppRole;
@@ -82,7 +98,7 @@ const MAX_RATE_ENTRIES = 5000;
 
 let cachedSessionSecret: Buffer | null = null;
 const ephemSessionSecret = crypto.randomBytes(32);
-const MAX_DELTA_LOG_ENTRIES = 60;
+const MAX_DELTA_LOG_ENTRIES = 180;
 let memoryPinStore: StoredPinRecord | null = null;
 let memoryAuthStore: StoredAuthRecord | null = null;
 let memoryOperatorUsers: StoredOperatorUser[] | null = null;
@@ -691,8 +707,40 @@ function sanitizeWarehouseState(raw: unknown): SharedWarehouseState {
   return { revision, updatedAt, updatedBy, warehousesMeta, warehouses };
 }
 
+async function readSharedWarehouseMeta(): Promise<{ revision: number; updatedAt: number; updatedBy: string } | null> {
+  if (hasPostgresConfig()) {
+    const pgMeta = await pgGetWarehouseMeta('sgp:warehouse:state');
+    if (pgMeta.hit) {
+      return {
+        revision: pgMeta.revision,
+        updatedAt: pgMeta.updatedAt,
+        updatedBy: pgMeta.updatedBy,
+      };
+    }
+    return null;
+  }
+  if (memoryWarehouseState && !getKvConfig()) {
+    return {
+      revision: memoryWarehouseState.revision,
+      updatedAt: memoryWarehouseState.updatedAt,
+      updatedBy: memoryWarehouseState.updatedBy,
+    };
+  }
+  return null;
+}
+
 async function readSharedWarehouseState(): Promise<SharedWarehouseState> {
   if (hasPostgresConfig()) {
+    const pgMeta = await pgGetWarehouseMeta('sgp:warehouse:state');
+    if (
+      pgMeta.hit &&
+      pgMeta.exists &&
+      pgMeta.revision > 0 &&
+      memoryWarehouseState &&
+      memoryWarehouseState.revision === pgMeta.revision
+    ) {
+      return memoryWarehouseState;
+    }
     const pgRes = await pgGetJson<unknown>('sgp:warehouse:state');
     if (!pgRes.hit) {
       throw new Error('Koneksi ke database PostgreSQL sedang bermasalah. Coba beberapa saat lagi.');
@@ -729,6 +777,7 @@ async function writeSharedWarehouseState(state: SharedWarehouseState): Promise<v
     }
   }
   memoryWarehouseState = state;
+  invalidateServerStockIndexCache();
   writeJsonToPaths('warehouse-state.json', 'sgp-warehouse-state.json', state);
 }
 
@@ -743,6 +792,7 @@ async function writeSharedWarehouseStateCas(
       throw new Error('Gagal menyimpan data gudang ke database PostgreSQL.');
     }
     memoryWarehouseState = state;
+    invalidateServerStockIndexCache();
     writeJsonToPaths('warehouse-state.json', 'sgp-warehouse-state.json', state);
     return { conflict: false };
   }
@@ -1267,6 +1317,71 @@ const auditLogsQuerySchema = z.object({
   q: z.string().trim().max(120).optional(),
 });
 
+const STOCK_ACTIVE_FIELD_ALLOWLIST = new Set([
+  'key',
+  'lok',
+  'barcode',
+  'sku',
+  'nama',
+  'kategori',
+  'qty',
+  'statusKey',
+  'statusLabel',
+  'statusCls',
+  'lastAtMs',
+  'lastAtWib',
+  'lastBy',
+  'exp',
+  'expLabel',
+  'expBadgeCls',
+]);
+
+const ALL_STOCK_SKU_FIELD_ALLOWLIST = new Set([
+  'groupKey',
+  'sku',
+  'barcodes',
+  'barcodeDisplay',
+  'nama',
+  'kategori',
+  'totalQty',
+  'locationCount',
+  'statusKey',
+  'statusLabel',
+  'statusCls',
+  'isInvalidSku',
+  'lastAtWib',
+  'lastBy',
+  'locations',
+]);
+
+const stockActiveQuerySchema = z.object({
+  warehouseId: z.string().trim().max(64).optional(),
+  page: z.coerce.number().int().min(1).max(5000).optional().default(1),
+  limit: z.coerce.number().int().min(10).max(200).optional().default(50),
+  status: z.enum(['all', 'ada', 'menipis', 'kosong', 'minus']).optional().default('all'),
+  category: z.string().trim().max(80).optional().default(''),
+  q: z.string().trim().max(120).optional().default(''),
+  fields: z.string().trim().max(400).optional(),
+});
+
+const allStockQuerySchema = z.object({
+  scope: z.enum(['sku', 'matrix']).optional().default('sku'),
+  warehouseId: z.string().trim().max(64).optional(),
+  page: z.coerce.number().int().min(1).max(5000).optional().default(1),
+  limit: z.coerce.number().int().min(10).max(200).optional().default(50),
+  status: z.enum(['all', 'ada', 'menipis', 'kosong', 'minus']).optional().default('all'),
+  sort: z.enum(['qty_desc', 'qty_asc', 'nama_asc', 'sku_asc']).optional().default('qty_desc'),
+  q: z.string().trim().max(120).optional().default(''),
+  groupKey: z.string().trim().max(120).optional(),
+  includeLocations: z.enum(['0', '1', 'true', 'false']).optional().default('0'),
+  fields: z.string().trim().max(400).optional(),
+});
+
+const masterMetaQuerySchema = z.object({
+  warehouseId: z.string().trim().max(64).optional(),
+  include: z.string().trim().max(200).optional(),
+});
+
 const csvLineSchema = z.object({
   sku: z.string().max(128).optional().default(''),
   nama: z.string().max(256).optional().default(''),
@@ -1496,7 +1611,7 @@ export function stampServerWarehouseState(
         const wasDeleted = Boolean(prevItem.deleted_at);
         const isDeleted = Boolean(item.deleted_at);
         const payloadChanged =
-          JSON.stringify(stripAuditMetaFields(prevItem)) !== JSON.stringify(stripAuditMetaFields(item));
+          stableStringify(stripAuditMetaFields(prevItem)) !== stableStringify(stripAuditMetaFields(item));
 
         if (!wasDeleted && isDeleted) {
           item.deleted_at = wibNow;
@@ -2190,11 +2305,34 @@ export function createApp() {
         return;
       }
 
-      const state = await readSharedWarehouseState();
       const sinceRaw = typeof req.query.since === 'string' && req.query.since !== '' ? Number(req.query.since) : NaN;
       const compact = req.query.compact === '1' || req.query.compact === 'true';
       const storageMode = getStorageMode();
       const nowMs = Date.now();
+      const fastMeta = await readSharedWarehouseMeta();
+
+      if (fastMeta) {
+        const fastEtag = `W/"wh-rev-${fastMeta.revision}-s${Number.isFinite(sinceRaw) ? sinceRaw : 'full'}-c${compact ? 1 : 0}"`;
+        res.setHeader('ETag', fastEtag);
+        res.setHeader('Cache-Control', 'private, no-cache');
+        if (String(req.headers['if-none-match'] || '').trim() === fastEtag) {
+          res.status(304).end();
+          return;
+        }
+        if (Number.isFinite(sinceRaw) && sinceRaw >= 0 && sinceRaw >= fastMeta.revision) {
+          res.json({
+            changed: false,
+            revision: fastMeta.revision,
+            updatedAt: fastMeta.updatedAt,
+            updatedBy: fastMeta.updatedBy,
+            serverTimeMs: nowMs,
+            storageMode,
+          });
+          return;
+        }
+      }
+
+      const state = await readSharedWarehouseState();
       const etag = `W/"wh-rev-${state.revision}-s${Number.isFinite(sinceRaw) ? sinceRaw : 'full'}-c${compact ? 1 : 0}"`;
       res.setHeader('ETag', etag);
       res.setHeader('Cache-Control', 'private, no-cache');
@@ -2262,6 +2400,213 @@ export function createApp() {
         warehousesMeta: state.warehousesMeta,
         warehouses: state.warehouses,
         storageMode,
+      });
+    })
+  );
+
+  app.get(
+    '/api/warehouse/stock-active',
+    asyncHandler(async (req: Request, res: Response) => {
+      const authState = await getAppAuthSessionIfAllowed(req);
+      if (!authState.satisfied) {
+        res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
+        return;
+      }
+
+      const parsed = stockActiveQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Parameter query Stock Aktif tidak valid.' });
+        return;
+      }
+
+      const qParams = parsed.data;
+      const state = await readSharedWarehouseState();
+      const defaultWid = state.warehousesMeta[0]?.id || Object.keys(state.warehouses)[0] || 'gp1';
+      const warehouseId = qParams.warehouseId || defaultWid;
+      const requestedFields = qParams.fields
+        ? qParams.fields
+            .split(',')
+            .map((f) => f.trim())
+            .filter((f) => STOCK_ACTIVE_FIELD_ALLOWLIST.has(f))
+        : undefined;
+
+      const etagSeed = `${state.revision}:${warehouseId}:${qParams.page}:${qParams.limit}:${qParams.status}:${qParams.category}:${qParams.q}:${requestedFields?.join(',') || ''}`;
+      const etag = `W/"stk-${crypto.createHash('sha1').update(etagSeed).digest('hex').slice(0, 16)}"`;
+      res.setHeader('ETag', etag);
+      res.setHeader('Cache-Control', 'private, no-cache');
+      if (String(req.headers['if-none-match'] || '').trim() === etag) {
+        res.status(304).end();
+        return;
+      }
+
+      const index = getOrComputeWarehouseStockIndex(state.revision, warehouseId, state.warehouses[warehouseId]);
+      const paged = queryStockActivePage(index, {
+        status: qParams.status,
+        category: qParams.category,
+        q: qParams.q,
+        page: qParams.page,
+        limit: qParams.limit,
+        fields: requestedFields,
+      });
+
+      res.json({
+        ok: true,
+        revision: state.revision,
+        warehouseId,
+        mode: index.mode,
+        cutoff: index.cutoff,
+        minThresh: index.minThresh,
+        categories: index.categories,
+        ...paged,
+      });
+    })
+  );
+
+  app.get(
+    '/api/warehouse/all-stock',
+    asyncHandler(async (req: Request, res: Response) => {
+      const authState = await getAppAuthSessionIfAllowed(req);
+      if (!authState.satisfied) {
+        res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
+        return;
+      }
+
+      const parsed = allStockQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Parameter query All Stock tidak valid.' });
+        return;
+      }
+
+      const qParams = parsed.data;
+      const state = await readSharedWarehouseState();
+      const defaultWid = state.warehousesMeta[0]?.id || Object.keys(state.warehouses)[0] || 'gp1';
+      const warehouseId = qParams.warehouseId || defaultWid;
+      const includeLocations = qParams.includeLocations === '1' || qParams.includeLocations === 'true';
+      const requestedFields = qParams.fields
+        ? qParams.fields
+            .split(',')
+            .map((f) => f.trim())
+            .filter((f) => ALL_STOCK_SKU_FIELD_ALLOWLIST.has(f))
+        : undefined;
+
+      const etagSeed = `${state.revision}:${qParams.scope}:${warehouseId}:${qParams.page}:${qParams.limit}:${qParams.status}:${qParams.sort}:${qParams.q}:${qParams.groupKey || ''}:${includeLocations ? 1 : 0}:${requestedFields?.join(',') || ''}`;
+      const etag = `W/"ask-${crypto.createHash('sha1').update(etagSeed).digest('hex').slice(0, 16)}"`;
+      res.setHeader('ETag', etag);
+      res.setHeader('Cache-Control', 'private, no-cache');
+      if (String(req.headers['if-none-match'] || '').trim() === etag) {
+        res.status(304).end();
+        return;
+      }
+
+      if (qParams.scope === 'matrix') {
+        const matrixPaged = queryAllWarehousesMatrixPage(
+          state.warehousesMeta,
+          state.warehouses,
+          state.revision,
+          {
+            q: qParams.q,
+            page: qParams.page,
+            limit: qParams.limit,
+          }
+        );
+        res.json({
+          ok: true,
+          scope: 'matrix',
+          revision: state.revision,
+          ...matrixPaged,
+        });
+        return;
+      }
+
+      const index = getOrComputeWarehouseStockIndex(state.revision, warehouseId, state.warehouses[warehouseId]);
+      const paged = queryAllStockSkuPage(index, {
+        status: qParams.status,
+        sort: qParams.sort,
+        q: qParams.q,
+        page: qParams.page,
+        limit: qParams.limit,
+        includeLocations,
+        groupKey: qParams.groupKey,
+        fields: requestedFields,
+      });
+
+      res.json({
+        ok: true,
+        scope: 'sku',
+        revision: state.revision,
+        warehouseId,
+        minThresh: index.minThresh,
+        ...paged,
+      });
+    })
+  );
+
+  app.get(
+    '/api/warehouse/master-meta',
+    asyncHandler(async (req: Request, res: Response) => {
+      const authState = await getAppAuthSessionIfAllowed(req);
+      if (!authState.satisfied) {
+        res.status(401).json({ error: 'Silakan masuk dengan email dan password terlebih dahulu.' });
+        return;
+      }
+
+      const parsed = masterMetaQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Parameter query Master Meta tidak valid.' });
+        return;
+      }
+
+      const state = await readSharedWarehouseState();
+      const defaultWid = state.warehousesMeta[0]?.id || Object.keys(state.warehouses)[0] || 'gp1';
+      const warehouseId = parsed.data.warehouseId || defaultWid;
+      const wh = isPlainObject(state.warehouses[warehouseId]) ? state.warehouses[warehouseId] : {};
+
+      const includeRaw = (parsed.data.include || 'master,lokasi,suppliers,config')
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      const includeSet = new Set(includeRaw);
+
+      const metaData: Record<string, unknown> = {};
+      if (includeSet.has('master')) {
+        metaData.master = Array.isArray(wh.master) ? wh.master : [];
+      }
+      if (includeSet.has('lokasi')) {
+        metaData.lokasi = Array.isArray(wh.lokasi) ? wh.lokasi : [];
+        metaData.lokasiMeta = isPlainObject(wh.lokasiMeta) ? wh.lokasiMeta : {};
+      }
+      if (includeSet.has('suppliers')) {
+        metaData.suppliers = Array.isArray(wh.suppliers) ? wh.suppliers : [];
+        metaData.supplierMeta = isPlainObject(wh.supplierMeta) ? wh.supplierMeta : {};
+      }
+      if (includeSet.has('config')) {
+        metaData.cutoff = wh.cutoff;
+        metaData.min = wh.min;
+        metaData.mode = wh.mode;
+        metaData.cover = wh.cover;
+        metaData.expMonths = wh.expMonths;
+      }
+
+      // Hash strictly the master/config slice so transaction-only bumps keep yielding 304
+      const sliceHash = crypto
+        .createHash('sha1')
+        .update(stableStringify({ warehouseId, warehousesMeta: state.warehousesMeta, metaData }))
+        .digest('hex')
+        .slice(0, 20);
+      const etag = `W/"meta-${warehouseId}-${sliceHash}"`;
+      res.setHeader('ETag', etag);
+      res.setHeader('Cache-Control', 'private, no-cache');
+      if (String(req.headers['if-none-match'] || '').trim() === etag) {
+        res.status(304).end();
+        return;
+      }
+
+      res.json({
+        ok: true,
+        revision: state.revision,
+        warehouseId,
+        warehousesMeta: state.warehousesMeta,
+        data: metaData,
       });
     })
   );
@@ -2390,10 +2735,15 @@ export function createApp() {
       const forceOverwrite = Boolean(bodyData.forceOverwrite);
 
       if (!forceOverwrite && currentState.revision > 0 && baseRevision < currentState.revision) {
+        const trimmedLatest = trimAuditLogsInWarehouses(currentState.warehouses, 80);
         res.status(409).json({
           conflict: true,
           error: 'Data gudang telah diperbarui oleh pengguna lain.',
-          latest: currentState,
+          latest: {
+            ...currentState,
+            warehouses: trimmedLatest.warehouses,
+            auditLogsMeta: trimmedLatest.auditLogsMeta,
+          },
           storageMode,
         });
         return;
@@ -2444,10 +2794,15 @@ export function createApp() {
         const cas = await writeSharedWarehouseStateCas(currentState.revision, nextState);
         if (cas.conflict) {
           const latestState = await readSharedWarehouseState();
+          const trimmedLatest = trimAuditLogsInWarehouses(latestState.warehouses, 80);
           res.status(409).json({
             conflict: true,
             error: 'Data gudang telah diperbarui oleh pengguna lain.',
-            latest: latestState,
+            latest: {
+              ...latestState,
+              warehouses: trimmedLatest.warehouses,
+              auditLogsMeta: trimmedLatest.auditLogsMeta,
+            },
             storageMode,
           });
           return;

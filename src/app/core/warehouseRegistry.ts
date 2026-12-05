@@ -5,7 +5,7 @@ import { waitForCloudBridge } from '../ui/rbac.ts';
 import { defaultCutoffISO, normBarcode, normLoc, normSku } from '../utils/format.ts';
 import { getCurrentActorName, parseWibDateTimeToMs, reconcileMutationsAndAuditLogs, trimAuditLogs } from './auditTimestamp.ts';
 import { migrateLegacySuratJalanList } from './suratJalan.ts';
-import { applyClientSnapshotDelta, computeClientSnapshotDelta } from './warehouseDelta.ts';
+import { applyClientSnapshotDelta, computeClientSnapshotDelta, stableStringify } from './warehouseDelta.ts';
 
 export function loadRegistry() {
   var reg = safeGet(REG_KEY, null);
@@ -257,6 +257,8 @@ export function applySharedStateLocally(remote) {
 
   appState.sharedSyncState.revision = Number(remote.revision || 0);
   appState.sharedSyncState.snapshot = cloneJsonSafe(buildSharedSnapshotFromLocal());
+  appState.stokDataVersion += 1;
+  window.__sgpCloud?.warehouse?.invalidateQueryCaches?.();
   saveSyncPersistence(true);
 }
 
@@ -302,12 +304,12 @@ export function mergeArrayByKey3Way(baseArr, localArr, remoteArr, keyFn) {
     var rItem = remoteMap.get(k);
 
     if (inLocal && inRemote) {
-      var lStr = JSON.stringify(lItem);
-      var rStr = JSON.stringify(rItem);
+      var lStr = stableStringify(lItem);
+      var rStr = stableStringify(rItem);
       if (lStr === rStr) {
         out.push(rItem);
       } else if (inBase) {
-        var bStr = JSON.stringify(bItem);
+        var bStr = stableStringify(bItem);
         if (lStr === bStr) out.push(rItem);
         else out.push(lItem);
       } else {
@@ -316,13 +318,13 @@ export function mergeArrayByKey3Way(baseArr, localArr, remoteArr, keyFn) {
     } else if (inLocal && !inRemote) {
       if (!inBase) {
         out.push(lItem);
-      } else if (JSON.stringify(lItem) !== JSON.stringify(bItem)) {
+      } else if (stableStringify(lItem) !== stableStringify(bItem)) {
         out.push(lItem);
       }
     } else if (!inLocal && inRemote) {
       if (!inBase) {
         out.push(rItem);
-      } else if (JSON.stringify(rItem) !== JSON.stringify(bItem)) {
+      } else if (stableStringify(rItem) !== stableStringify(bItem)) {
         out.push(rItem);
       }
     }
@@ -562,13 +564,43 @@ export async function pushSharedWarehouseState(forceInitialPush?: boolean) {
       if (err.storageMode) appState.sharedSyncState.storageMode = err.storageMode;
       triggerRenderOrDefer();
       try {
+        var conflictRev = Number(remoteLatest.revision || 0);
+        var conflictDelta =
+          conflictRev > 0 && appState.sharedSyncState.storageMode !== 'firestore'
+            ? computeClientSnapshotDelta(
+                { warehousesMeta: remoteLatest.warehousesMeta, warehouses: remoteLatest.warehouses || {} },
+                mergedSnap
+              )
+            : null;
+        if (conflictDelta && Object.keys(conflictDelta).length === 0) {
+          appState.sharedSyncState.revision = conflictRev;
+          appState.sharedSyncState.snapshot = cloneJsonSafe(mergedSnap);
+          appState.sharedSyncState.lastSyncedSnapshot = appState.sharedSyncState.snapshot;
+          appState.sharedSyncState.pending = false;
+          appState.sharedSyncState.dirty = false;
+          appState.sharedSyncState.retryDelayMs = 2000;
+          appState.sharedSyncState.lastError = '';
+          appState.sharedSyncState.offlineNotified = false;
+          adaptivePollDelayMs = POLL_BASE_MS;
+          saveSyncPersistence(true);
+          refreshRealtimeSubscription();
+          showToast('Data sudah digabungkan dengan pembaruan server terbaru.', 'info');
+          return;
+        }
+        var conflictPayload = conflictDelta
+          ? {
+              mode: 'delta' as const,
+              baseRevision: conflictRev,
+              delta: conflictDelta,
+            }
+          : {
+              mode: 'full' as const,
+              baseRevision: conflictRev,
+              warehousesMeta: mergedSnap.warehousesMeta,
+              warehouses: mergedSnap.warehouses,
+            };
         var resolvedRes = await window.__sgpCloud.warehouse.saveState(
-          {
-            mode: 'full',
-            baseRevision: Number(remoteLatest.revision || 0),
-            warehousesMeta: mergedSnap.warehousesMeta,
-            warehouses: mergedSnap.warehouses
-          },
+          conflictPayload,
           appState.appAuthToken || null
         );
         if (resolvedRes && resolvedRes.ok) {
@@ -721,7 +753,7 @@ export async function pullSharedWarehouseState(isInitialOrManual?: boolean | str
       warehousesMeta: localBefore.warehousesMeta,
       warehouses: localBefore.warehouses
     };
-    var isDifferent = JSON.stringify(localComparable) !== JSON.stringify(remoteComparable);
+    var isDifferent = stableStringify(localComparable) !== stableStringify(remoteComparable);
 
     if (isDifferent) {
       var wasLoadedBefore = appState.sharedSyncState.revision > 0 && !isSharedSnapshotEmpty(localBefore);
@@ -871,6 +903,8 @@ export function writeWarehouseData(wid: string, data: any, skipSync?: boolean) {
     safeSet(p + f, data[f]);
   });
   safeSet(p + 'updatedAt', Date.now());
+  appState.stokDataVersion += 1;
+  window.__sgpCloud?.warehouse?.invalidateQueryCaches?.();
   if (!skipSync) {
     scheduleSharedSyncPush();
   }
@@ -881,6 +915,8 @@ export function deleteWarehouseStorage(wid: string, skipSync?: boolean) {
   FIELDS.forEach(function (f) {
     safeDel(p + f);
   });
+  appState.stokDataVersion += 1;
+  window.__sgpCloud?.warehouse?.invalidateQueryCaches?.();
   if (!skipSync) {
     scheduleSharedSyncPush();
   }

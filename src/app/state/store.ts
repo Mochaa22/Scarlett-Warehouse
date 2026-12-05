@@ -216,6 +216,9 @@ export interface AppStateContainer {
   stokPage: number;
   stokSkuPage: number;
   stokPageSize: number;
+  semuaPage: number;
+  semuaPageSize: number;
+  stokDataVersion: number;
   stokSkuSort: 'qty_desc' | 'qty_asc' | 'nama_asc' | 'sku_asc';
   defectFilter: string;
   expFilter: string;
@@ -346,6 +349,9 @@ export const appState: AppStateContainer = {
   stokPage: 1,
   stokSkuPage: 1,
   stokPageSize: 50,
+  semuaPage: 1,
+  semuaPageSize: 50,
+  stokDataVersion: 0,
   stokSkuSort: 'qty_desc',
   defectFilter: 'KARANTINA',
   expFilter: 'alert',

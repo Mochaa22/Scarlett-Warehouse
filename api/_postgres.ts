@@ -178,6 +178,46 @@ export async function pgGetJson<T>(key: string): Promise<{ hit: boolean; value: 
   }
 }
 
+export async function pgGetWarehouseMeta(key: string): Promise<{
+  hit: boolean;
+  exists: boolean;
+  revision: number;
+  updatedAt: number;
+  updatedBy: string;
+}> {
+  const pool = getPool();
+  if (!pool) return { hit: false, exists: false, revision: 0, updatedAt: 0, updatedBy: '' };
+  try {
+    await ensureStoreTable(pool);
+    const result = await pool.query<{
+      revision: number;
+      updated_at: number;
+      updated_by: string;
+    }>(
+      `SELECT
+        COALESCE((value->>'revision')::integer, 0) AS revision,
+        COALESCE((value->>'updatedAt')::bigint, 0) AS updated_at,
+        COALESCE(value->>'updatedBy', '') AS updated_by
+       FROM sgp_store WHERE key = $1 LIMIT 1`,
+      [key]
+    );
+    if (!result.rows.length) {
+      return { hit: true, exists: false, revision: 0, updatedAt: 0, updatedBy: '' };
+    }
+    const row = result.rows[0];
+    return {
+      hit: true,
+      exists: true,
+      revision: Number(row.revision || 0),
+      updatedAt: Number(row.updated_at || 0),
+      updatedBy: String(row.updated_by || ''),
+    };
+  } catch (err) {
+    console.error('PostgreSQL meta read error:', err instanceof Error ? err.message : 'unknown');
+    return { hit: false, exists: false, revision: 0, updatedAt: 0, updatedBy: '' };
+  }
+}
+
 export async function pgSetJson(key: string, value: unknown): Promise<boolean> {
   const pool = getPool();
   if (!pool) return false;

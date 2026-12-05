@@ -19,7 +19,7 @@ import { parseDelimitedLines } from '../services/xlsxService.ts';
 import { appState, renderApp } from '../state/store.ts';
 import { closeTextModal, confirmDialog, openCopyTSV, openTextModal, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { classifyExpiry, esc, fmtNum, normBarcode, normLoc, normSku, parseDate, parseExpDate, parseQty, stockKey, todayISO, uid } from '../utils/format.ts';
-import { byId, targetEl } from '../utils/dom.ts';
+import { byId, debounceFn, targetEl } from '../utils/dom.ts';
 
 // === HALAMAN 3A: BARANG DEFECT & KARANTINA ===
 export function renderDefect(root, d, an) {
@@ -316,12 +316,21 @@ export function renderDefect(root, d, an) {
     saveDefectRecord();
   });
 
-  byId('search-defect').addEventListener('input', function (e) {
-    appState.searchState.defect = targetEl(e).value;
-    renderApp();
-    var s = byId('search-defect');
-    if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
-  });
+  var searchDefectEl = byId('search-defect');
+  if (searchDefectEl) {
+    var applyDefectSearch = debounceFn(function () {
+      var wasFocused = document.activeElement && document.activeElement.id === 'search-defect';
+      renderApp();
+      if (wasFocused) {
+        var s = byId('search-defect');
+        if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+      }
+    }, 220);
+    searchDefectEl.addEventListener('input', function (e) {
+      appState.searchState.defect = targetEl(e).value;
+      applyDefectSearch();
+    });
+  }
 
   root.querySelectorAll('[data-df]').forEach(function (b) {
     b.addEventListener('click', function () {
@@ -718,12 +727,21 @@ export function renderExpire(root, d, an) {
     });
   });
 
-  byId('search-expire').addEventListener('input', function (e) {
-    appState.searchState.expire = targetEl(e).value;
-    renderApp();
-    var s = byId('search-expire');
-    if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
-  });
+  var searchExpireEl = byId('search-expire');
+  if (searchExpireEl) {
+    var applyExpireSearch = debounceFn(function () {
+      var wasFocused = document.activeElement && document.activeElement.id === 'search-expire';
+      renderApp();
+      if (wasFocused) {
+        var s = byId('search-expire');
+        if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+      }
+    }, 220);
+    searchExpireEl.addEventListener('input', function (e) {
+      appState.searchState.expire = targetEl(e).value;
+      applyExpireSearch();
+    });
+  }
 
   root.querySelectorAll('[data-ef]').forEach(function (b) {
     b.addEventListener('click', function () {

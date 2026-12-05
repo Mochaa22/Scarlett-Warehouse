@@ -16,7 +16,7 @@ import { appState, renderApp, safeGet } from '../state/store.ts';
 import { iconSvg, openSkuDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
 import { esc, fmtNum, getPeriodLabel, matchesDatePeriod, normBarcode, normSku, todayISO } from '../utils/format.ts';
-import { byId, targetEl } from '../utils/dom.ts';
+import { byId, debounceFn, targetEl } from '../utils/dom.ts';
 import { getAdminInboundMatches } from './inboundView.ts';
 
 // === HALAMAN 1: DASHBOARD ===
@@ -518,13 +518,16 @@ export function renderDashboard(root, d, an) {
   }
   var repSearchEl = byId('rep-search') as HTMLInputElement;
   if (repSearchEl) {
-    repSearchEl.addEventListener('input', function (e) {
-      rf.q = targetEl(e).value;
+    var applyRepSearch = debounceFn(function () {
       var updated = computeReportFiltered();
       var tbody = byId('rep-table-body');
       var sumEl = byId('rep-summary');
       if (tbody) tbody.innerHTML = buildReportTableBodyHtml(updated);
       if (sumEl) sumEl.innerHTML = buildReportSummaryHtml(updated);
+    }, 200);
+    repSearchEl.addEventListener('input', function (e) {
+      rf.q = targetEl(e).value;
+      applyRepSearch();
     });
   }
   var repResetBtn = byId('rep-reset-btn');

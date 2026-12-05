@@ -46,6 +46,23 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
+export function stableStringify(v: unknown): string {
+  if (v === null || v === undefined) return String(v);
+  if (typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) {
+    return '[' + v.map((item) => (item === undefined ? 'null' : stableStringify(item))).join(',') + ']';
+  }
+  const obj = v as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const parts: string[] = [];
+  for (const k of keys) {
+    const val = obj[k];
+    if (val === undefined) continue;
+    parts.push(JSON.stringify(k) + ':' + stableStringify(val));
+  }
+  return '{' + parts.join(',') + '}';
+}
+
 export function clientDeltaRecordKey(collectionKey: string, item: unknown): string {
   if (collectionKey === 'lokasi') {
     return normLoc(item);
@@ -62,7 +79,7 @@ export function clientDeltaRecordKey(collectionKey: string, item: unknown): stri
   }
   if (typeof item.id === 'string' && item.id.trim()) return item.id.trim();
   if (typeof item.id === 'number') return String(item.id);
-  return JSON.stringify(item);
+  return stableStringify(item);
 }
 
 function computeCollectionPatch(
@@ -75,7 +92,7 @@ function computeCollectionPatch(
   for (const item of Array.isArray(prevArr) ? prevArr : []) {
     const k = clientDeltaRecordKey(collectionKey, item);
     if (!k) continue;
-    prevMap.set(k, JSON.stringify(item));
+    prevMap.set(k, stableStringify(item));
   }
 
   const nextKeys = new Set<string>();
@@ -83,7 +100,7 @@ function computeCollectionPatch(
   for (const item of Array.isArray(nextArr) ? nextArr : []) {
     const k = clientDeltaRecordKey(collectionKey, item);
     if (!k) continue;
-    const json = JSON.stringify(item);
+    const json = stableStringify(item);
     nextKeys.add(k);
     if (prevMap.get(k) !== json) {
       upserts.push(item);
@@ -175,7 +192,7 @@ export function computeClientSnapshotDelta(
     nama: String(m.nama || ''),
     legacy: Boolean(m.legacy),
   }));
-  if (JSON.stringify(cleanPrevMeta) !== JSON.stringify(cleanNextMeta)) {
+  if (stableStringify(cleanPrevMeta) !== stableStringify(cleanNextMeta)) {
     delta.warehousesMeta = cleanNextMeta;
     hasAny = true;
   }
@@ -219,7 +236,7 @@ export function computeClientSnapshotDelta(
       const nextMap = isPlainObject(nextWh[mapKey]) ? nextWh[mapKey] : {};
       const mapDiff: Record<string, unknown | null> = {};
       for (const [k, v] of Object.entries(nextMap)) {
-        if (JSON.stringify(prevMap[k]) !== JSON.stringify(v)) {
+        if (stableStringify(prevMap[k]) !== stableStringify(v)) {
           mapDiff[k] = v;
         }
       }
@@ -237,7 +254,7 @@ export function computeClientSnapshotDelta(
     for (const scalarKey of DELTA_SCALAR_KEYS) {
       if (
         nextWh[scalarKey] !== undefined &&
-        JSON.stringify(prevWh[scalarKey]) !== JSON.stringify(nextWh[scalarKey])
+        stableStringify(prevWh[scalarKey]) !== stableStringify(nextWh[scalarKey])
       ) {
         scalars[scalarKey] = nextWh[scalarKey];
         whHasChange = true;

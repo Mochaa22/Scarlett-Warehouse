@@ -6,7 +6,7 @@ import { buildPindahWhatsappSlip, openWhatsappSlipModal, removeTxSafely } from '
 import { appState, renderApp } from '../state/store.ts';
 import { iconSvg, openCopyTSV, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { esc, fmtNum, normBarcode, normLoc, normSku, parseDate, parseExpDate, parseQty, stockKey, todayISO, uid } from '../utils/format.ts';
-import { byId, targetEl } from '../utils/dom.ts';
+import { byId, debounceFn, targetEl } from '../utils/dom.ts';
 
 // === HALAMAN PERPINDAHAN BARANG ANTAR LOKASI (TRANSFER LOKASI) ===
 export function getMovementExpiryOptions(d, item) {
@@ -402,12 +402,21 @@ export function renderPindah(root, d, an) {
     });
   });
 
-  byId('search-pindah').addEventListener('input', function (e) {
-    appState.searchState.pindah = targetEl(e).value;
-    renderApp();
-    var s = byId('search-pindah');
-    if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
-  });
+  var searchPindahEl = byId('search-pindah');
+  if (searchPindahEl) {
+    var applyPindahSearch = debounceFn(function () {
+      var wasFocused = document.activeElement && document.activeElement.id === 'search-pindah';
+      renderApp();
+      if (wasFocused) {
+        var s = byId('search-pindah');
+        if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+      }
+    }, 220);
+    searchPindahEl.addEventListener('input', function (e) {
+      appState.searchState.pindah = targetEl(e).value;
+      applyPindahSearch();
+    });
+  }
 
   byId('copy-pindah-btn').addEventListener('click', function () {
     openCopyTSV('Salin Perpindahan Barang', ['Waktu (WIB)', 'Dibuat Oleh', 'Tanggal', 'Dari', 'Ke', 'Barcode', 'SKU', 'Nama Produk', 'Expiry Date', 'Qty', 'Terakhir Diubah (WIB)'], rows.map(function (r) {

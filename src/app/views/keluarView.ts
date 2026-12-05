@@ -10,7 +10,7 @@ import { openBulkTxModal } from '../ui/bulkTxModal.ts';
 import { confirmDialog, iconSvg, openCopyTSV, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
 import { classifyExpiry, esc, fmtNum, getPeriodFileSlug, getPeriodLabel, matchesDatePeriod, normBarcode, normLoc, normSku, parseExpDate, parseQty, stockKey, todayISO, uid } from '../utils/format.ts';
-import { byId, targetEl } from '../utils/dom.ts';
+import { byId, debounceFn, targetEl } from '../utils/dom.ts';
 
 // === HALAMAN 3: BARANG KELUAR (STOCKKEEPER & ADMIN ANCANTHO) ===
 export function renderKeluar(root, d, an) {
@@ -999,11 +999,17 @@ export function renderKeluar(root, d, an) {
 
   var searchOut = byId('search-keluar');
   if (searchOut) {
+    var applyKeluarSearch = debounceFn(function () {
+      var wasFocused = document.activeElement && document.activeElement.id === 'search-keluar';
+      renderApp();
+      if (wasFocused) {
+        var s = byId('search-keluar');
+        if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+      }
+    }, 220);
     searchOut.addEventListener('input', function (e) {
       appState.searchState.keluar = targetEl(e).value;
-      renderApp();
-      var s = byId('search-keluar');
-      if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+      applyKeluarSearch();
     });
   }
 

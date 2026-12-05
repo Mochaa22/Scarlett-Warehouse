@@ -10,7 +10,7 @@ import { openBulkTxModal } from '../ui/bulkTxModal.ts';
 import { iconSvg, openCopyTSV, openTransactionDetailModal, pageHeaderHtml, showToast } from '../ui/feedback.ts';
 import { getEffectiveRole } from '../ui/rbac.ts';
 import { classifyExpiry, esc, fmtNum, getPeriodFileSlug, getPeriodLabel, matchesDatePeriod, normBarcode, normLoc, normSku, parseExpDate, parseQty, todayISO, uid } from '../utils/format.ts';
-import { byId, targetEl } from '../utils/dom.ts';
+import { byId, debounceFn, targetEl } from '../utils/dom.ts';
 
 // === HALAMAN 2: BARANG MASUK (INPUT STOCKKEEPER & SCAN BERUNTUN) ===
 let masukRole = 'stockkeeper';
@@ -423,11 +423,17 @@ export function renderMasuk(root, d) {
 
   var searchIn = byId('search-masuk');
   if (searchIn) {
+    var applyMasukSearch = debounceFn(function () {
+      var wasFocused = document.activeElement && document.activeElement.id === 'search-masuk';
+      renderApp();
+      if (wasFocused) {
+        var s = byId('search-masuk');
+        if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+      }
+    }, 220);
     searchIn.addEventListener('input', function (e) {
       appState.searchState.masuk = targetEl(e).value;
-      renderApp();
-      var s = byId('search-masuk');
-      if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+      applyMasukSearch();
     });
   }
 

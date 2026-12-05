@@ -64,6 +64,23 @@ function normBarcodeKey(v: unknown): string {
   return s === '8997236031231NEW' ? '8997236031231' : s;
 }
 
+export function stableStringify(v: unknown): string {
+  if (v === null || v === undefined) return String(v);
+  if (typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) {
+    return '[' + v.map((item) => (item === undefined ? 'null' : stableStringify(item))).join(',') + ']';
+  }
+  const obj = v as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const parts: string[] = [];
+  for (const k of keys) {
+    const val = obj[k];
+    if (val === undefined) continue;
+    parts.push(JSON.stringify(k) + ':' + stableStringify(val));
+  }
+  return '{' + parts.join(',') + '}';
+}
+
 export function deltaRecordKey(collectionKey: string, item: unknown): string {
   if (collectionKey === 'lokasi') {
     return normLocKey(item);
@@ -80,7 +97,7 @@ export function deltaRecordKey(collectionKey: string, item: unknown): string {
   }
   if (typeof item.id === 'string' && item.id.trim()) return item.id.trim();
   if (typeof item.id === 'number') return String(item.id);
-  return JSON.stringify(item);
+  return stableStringify(item);
 }
 
 export function computeCollectionPatch(
@@ -93,7 +110,7 @@ export function computeCollectionPatch(
   for (const item of Array.isArray(prevArr) ? prevArr : []) {
     const k = deltaRecordKey(collectionKey, item);
     if (!k) continue;
-    prevMap.set(k, { item, json: JSON.stringify(item) });
+    prevMap.set(k, { item, json: stableStringify(item) });
   }
 
   const nextMap = new Map<string, { item: unknown; json: string }>();
@@ -101,7 +118,7 @@ export function computeCollectionPatch(
   for (const item of Array.isArray(nextArr) ? nextArr : []) {
     const k = deltaRecordKey(collectionKey, item);
     if (!k) continue;
-    const json = JSON.stringify(item);
+    const json = stableStringify(item);
     nextMap.set(k, { item, json });
     const prev = prevMap.get(k);
     if (!prev || prev.json !== json) {
@@ -197,7 +214,7 @@ export function computeSnapshotDelta(
     nama: String(m.nama || ''),
     legacy: Boolean(m.legacy),
   }));
-  if (JSON.stringify(cleanPrevMeta) !== JSON.stringify(cleanNextMeta)) {
+  if (stableStringify(cleanPrevMeta) !== stableStringify(cleanNextMeta)) {
     delta.warehousesMeta = cleanNextMeta;
     hasAny = true;
   }
@@ -242,7 +259,7 @@ export function computeSnapshotDelta(
       const nextMap = isPlainObject(nextWh[mapKey]) ? nextWh[mapKey] : {};
       const mapDiff: Record<string, unknown | null> = {};
       for (const [k, v] of Object.entries(nextMap)) {
-        if (JSON.stringify(prevMap[k]) !== JSON.stringify(v)) {
+        if (stableStringify(prevMap[k]) !== stableStringify(v)) {
           mapDiff[k] = v;
         }
       }
@@ -262,7 +279,7 @@ export function computeSnapshotDelta(
 
     const scalars: Record<string, unknown> = {};
     for (const scalarKey of DELTA_SCALAR_KEYS) {
-      if (nextWh[scalarKey] !== undefined && JSON.stringify(prevWh[scalarKey]) !== JSON.stringify(nextWh[scalarKey])) {
+      if (nextWh[scalarKey] !== undefined && stableStringify(prevWh[scalarKey]) !== stableStringify(nextWh[scalarKey])) {
         scalars[scalarKey] = nextWh[scalarKey];
         whHasChange = true;
       }

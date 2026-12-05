@@ -7,6 +7,7 @@ import {
   loadRegistry,
   pullSharedWarehouseState,
   saveRegistry,
+  whPrefix,
 } from './core/warehouseRegistry.ts';
 import { closeCameraScanner } from './services/scannerService.ts';
 import {
@@ -15,6 +16,7 @@ import {
   appState,
   registerAppRenderer,
   safeGet,
+  safeGetRaw,
   sessionSetRaw,
 } from './state/store.ts';
 import { initAppAuthGate } from './ui/authGate.ts';
@@ -36,17 +38,12 @@ import {
   getSelectableWarehouses,
   openRoleModal,
 } from './ui/rbac.ts';
-import { renderKelolaGudang, renderMasterImpor, renderPengaturan } from './views/adminViews.ts';
-import { renderAuditTrail } from './views/auditView.ts';
-import { renderCycleCount } from './views/cycleCountView.ts';
+import { todayISO } from './utils/format.ts';
 import { renderDashboard } from './views/dashboardView.ts';
-import { renderDefect, renderExpire } from './views/defectExpireView.ts';
 import { renderInbound } from './views/inboundView.ts';
 import { renderAnalitik, renderCekData, renderSemuaGudang, renderStok } from './views/inventoryViews.ts';
 import { renderKeluar } from './views/keluarView.ts';
 import { renderMasuk } from './views/masukView.ts';
-import { renderOpname } from './views/opnameView.ts';
-import { renderPindah } from './views/transferPindahView.ts';
 
 type ViewRenderer = (root: HTMLElement, d: any, an: any) => void;
 
@@ -55,23 +52,92 @@ const VIEW_RENDERERS: Record<string, ViewRenderer> = {
   masuk: (root, d) => renderMasuk(root, d),
   inbound: (root, d, an) => renderInbound(root, d, an),
   keluar: (root, d, an) => renderKeluar(root, d, an),
-  defect: (root, d, an) => renderDefect(root, d, an),
-  expire: (root, d, an) => renderExpire(root, d, an),
-  pindah: (root, d, an) => renderPindah(root, d, an),
-  opname: (root, d, an) => renderOpname(root, d, an),
-  cyclecount: (root, d, an) => renderCycleCount(root, d, an),
   stok: (root, d, an) => renderStok(root, d, an),
   semua: (root) => renderSemuaGudang(root),
   analitik: (root, d, an) => renderAnalitik(root, d, an),
   cek: (root, d, an) => renderCekData(root, d, an),
-  audit: (root, d, an) => renderAuditTrail(root, d, an),
-  gudang: (root) => renderKelolaGudang(root),
-  master: (root, d) => renderMasterImpor(root, d),
-  pengaturan: (root, d) => renderPengaturan(root, d),
 };
 
+const LAZY_VIEW_LOADERS: Record<string, () => Promise<ViewRenderer>> = {
+  defect: async () => {
+    const m = await import('./views/defectExpireView.ts');
+    return (root, d, an) => m.renderDefect(root, d, an);
+  },
+  expire: async () => {
+    const m = await import('./views/defectExpireView.ts');
+    return (root, d, an) => m.renderExpire(root, d, an);
+  },
+  pindah: async () => {
+    const m = await import('./views/transferPindahView.ts');
+    return (root, d, an) => m.renderPindah(root, d, an);
+  },
+  opname: async () => {
+    const m = await import('./views/opnameView.ts');
+    return (root, d, an) => m.renderOpname(root, d, an);
+  },
+  cyclecount: async () => {
+    const m = await import('./views/cycleCountView.ts');
+    return (root, d, an) => m.renderCycleCount(root, d, an);
+  },
+  audit: async () => {
+    const m = await import('./views/auditView.ts');
+    return (root, d, an) => m.renderAuditTrail(root, d, an);
+  },
+  gudang: async () => {
+    const m = await import('./views/adminViews.ts');
+    return (root) => m.renderKelolaGudang(root);
+  },
+  master: async () => {
+    const m = await import('./views/adminViews.ts');
+    return (root, d) => m.renderMasterImpor(root, d);
+  },
+  pengaturan: async () => {
+    const m = await import('./views/adminViews.ts');
+    return (root, d) => m.renderPengaturan(root, d);
+  },
+};
+
+let cachedAnalysisKey = '';
+let cachedAnalysisValue: any = null;
+let activeRenderSeq = 0;
+
+function getMemoizedAnalysis(d: any) {
+  const wid = appState.W?.cur || '';
+  const updatedRaw = safeGetRaw(whPrefix(wid) + 'updatedAt') || '';
+  const key = [
+    wid,
+    appState.stokDataVersion,
+    appState.sharedSyncState.revision,
+    updatedRaw,
+    todayISO(),
+    d.cutoff || '',
+    Number(d.min || 0),
+    d.mode || 'mut',
+    Number(d.cover || 0),
+    Number(d.expMonths || 0),
+    Array.isArray(d.master) ? d.master.length : 0,
+    Array.isArray(d.lokasi) ? d.lokasi.length : 0,
+    Array.isArray(d.opening) ? d.opening.length : 0,
+    Array.isArray(d.allstock) ? d.allstock.length : 0,
+    Array.isArray(d.masuk) ? d.masuk.length : 0,
+    Array.isArray(d.keluar) ? d.keluar.length : 0,
+    Array.isArray(d.pindah) ? d.pindah.length : 0,
+    Array.isArray(d.defect) ? d.defect.length : 0,
+    Array.isArray(d.batches) ? d.batches.length : 0,
+    Array.isArray(d.cycleCounts) ? d.cycleCounts.length : 0,
+  ].join('|');
+  if (cachedAnalysisValue && cachedAnalysisKey === key) {
+    return cachedAnalysisValue;
+  }
+  const computed = computeWarehouseAnalysis(d);
+  cachedAnalysisKey = key;
+  cachedAnalysisValue = computed;
+  return computed;
+}
+
 export function renderApp(): void {
-  const role = enforceRoleRouteGuard();
+  const seq = ++activeRenderSeq;
+  enforceRoleRouteGuard();
   sessionSetRaw(ACTIVE_TAB_KEY, appState.currentTab);
   const options = getSelectableWarehouses();
   if (options.length && !options.some((warehouse) => warehouse.id === appState.W.cur)) {
@@ -79,7 +145,7 @@ export function renderApp(): void {
     saveRegistry();
   }
   const d = options.length ? curData() : defaultWhData();
-  const an = computeWarehouseAnalysis(d);
+  const an = getMemoizedAnalysis(d);
   renderChrome(an);
 
   const root = document.getElementById('view-root');
@@ -91,9 +157,30 @@ export function renderApp(): void {
     return;
   }
 
-  const renderer = VIEW_RENDERERS[appState.currentTab];
-  if (renderer) renderer(root, d, an);
-  syncLiveWibClockElements();
+  const tab = appState.currentTab;
+  const renderer = VIEW_RENDERERS[tab];
+  if (renderer) {
+    renderer(root, d, an);
+    syncLiveWibClockElements();
+    return;
+  }
+
+  const lazyLoader = LAZY_VIEW_LOADERS[tab];
+  if (lazyLoader) {
+    void lazyLoader().then((loadedRenderer) => {
+      VIEW_RENDERERS[tab] = loadedRenderer;
+      if (seq !== activeRenderSeq || appState.currentTab !== tab) return;
+      const latestRoot = document.getElementById('view-root');
+      if (!latestRoot) return;
+      const freshOptions = getSelectableWarehouses();
+      const freshD = freshOptions.length ? curData() : defaultWhData();
+      const freshAn = getMemoizedAnalysis(freshD);
+      loadedRenderer(latestRoot, freshD, freshAn);
+      syncLiveWibClockElements();
+    }).catch((err) => {
+      console.error('Lazy view load error:', err);
+    });
+  }
 }
 
 function captureInitialHtmlSnapshot(): void {

@@ -81,6 +81,95 @@ export interface AuditLogsPageResponse {
   items: Array<Record<string, unknown>>;
 }
 
+export interface StockActiveQueryParams {
+  warehouseId: string;
+  page?: number;
+  limit?: number;
+  status?: string;
+  category?: string;
+  q?: string;
+  fields?: string[];
+}
+
+export interface StockActivePageResponse {
+  ok: boolean;
+  revision: number;
+  warehouseId: string;
+  mode: string;
+  cutoff: string;
+  minThresh: number;
+  categories: string[];
+  totalItems: number;
+  totalPages: number;
+  page: number;
+  limit: number;
+  totalQty: number;
+  items: Array<Record<string, unknown>>;
+}
+
+export interface AllStockSkuQueryParams {
+  warehouseId: string;
+  page?: number;
+  limit?: number;
+  status?: string;
+  sort?: string;
+  q?: string;
+  groupKey?: string;
+  includeLocations?: boolean;
+  fields?: string[];
+}
+
+export interface AllStockSkuPageResponse {
+  ok: boolean;
+  scope: 'sku';
+  revision: number;
+  warehouseId: string;
+  minThresh: number;
+  totalItems: number;
+  totalPages: number;
+  page: number;
+  limit: number;
+  totalQty: number;
+  items: Array<Record<string, unknown>>;
+}
+
+export interface AllWarehousesMatrixQueryParams {
+  page?: number;
+  limit?: number;
+  q?: string;
+}
+
+export interface AllWarehousesMatrixPageResponse {
+  ok: boolean;
+  scope: 'matrix';
+  revision: number;
+  totalItems: number;
+  totalPages: number;
+  page: number;
+  limit: number;
+  grandTotalQty: number;
+  warehouses: Array<{
+    id: string;
+    nama: string;
+    legacy?: boolean;
+    stats: { skuAktif: number; totalPcs: number; lowCount: number; minusCount: number };
+  }>;
+  items: Array<{ sku: string; nama: string; perWh: Record<string, number>; total: number }>;
+}
+
+export interface MasterMetaQueryParams {
+  warehouseId?: string;
+  include?: string[];
+}
+
+export interface MasterMetaResponse {
+  ok: boolean;
+  revision: number;
+  warehouseId: string;
+  warehousesMeta: WarehouseMetaRecord[];
+  data: Record<string, unknown>;
+}
+
 export interface SaveWarehouseStateResult {
   ok: boolean;
   conflict?: boolean;
@@ -656,6 +745,13 @@ export function initCloudBridge(): void {
     },
 
     warehouse: {
+      invalidateQueryCaches(): void {
+        clearBridgeCaches('/api/warehouse/stock-active');
+        clearBridgeCaches('/api/warehouse/all-stock');
+        clearBridgeCaches('/api/warehouse/audit-logs');
+        clearBridgeCaches('/api/warehouse/master-meta');
+      },
+
       async getState(
         since?: number | null,
         authToken?: string | null
@@ -666,7 +762,7 @@ export function initCloudBridge(): void {
           if (typeof since === 'number' && Number.isFinite(since) && since >= 0) {
             sp.set('since', String(since));
           }
-          return requestJson<SharedWarehouseStateResponse>(
+          const stateRes = await requestJson<SharedWarehouseStateResponse>(
             `/api/warehouse/state?${sp.toString()}`,
             {
               method: 'GET',
@@ -674,6 +770,12 @@ export function initCloudBridge(): void {
             },
             { useEtag: true, dedupKey: 'warehouse_state' }
           );
+          if (stateRes && stateRes.changed) {
+            clearBridgeCaches('/api/warehouse/stock-active');
+            clearBridgeCaches('/api/warehouse/all-stock');
+            clearBridgeCaches('/api/warehouse/audit-logs');
+          }
+          return stateRes;
         }
         const snap = await pullAllWarehousesFromFirestore();
         lastFirestoreSnap = JSON.parse(JSON.stringify(snap)) as CloudWarehouseSnapshot;
@@ -688,6 +790,121 @@ export function initCloudBridge(): void {
           warehouses: snap.warehouses as unknown as Record<string, Record<string, unknown>>,
           storageMode: 'firestore',
         };
+      },
+
+      async getStockActive(
+        params: StockActiveQueryParams,
+        authToken?: string | null
+      ): Promise<StockActivePageResponse> {
+        const sp = new URLSearchParams();
+        sp.set('warehouseId', params.warehouseId);
+        if (typeof params.page === 'number') sp.set('page', String(params.page));
+        if (typeof params.limit === 'number') sp.set('limit', String(params.limit));
+        if (params.status && params.status !== 'all') sp.set('status', params.status);
+        if (params.category) sp.set('category', params.category);
+        if (params.q) sp.set('q', params.q);
+        if (params.fields && params.fields.length > 0) sp.set('fields', params.fields.join(','));
+        const url = `/api/warehouse/stock-active?${sp.toString()}`;
+        const ttlKey = `ttl:${authToken ? authToken.slice(0, 24) : 'cookie'}|${url}`;
+        const hit = shortGetTtlCache.get(ttlKey);
+        if (hit && Date.now() < hit.expiresAt) {
+          return hit.data as StockActivePageResponse;
+        }
+        const res = await requestJson<StockActivePageResponse>(
+          url,
+          {
+            method: 'GET',
+            headers: buildAuthHeaders(authToken),
+          },
+          { useEtag: true, dedupKey: 'stock_active' }
+        );
+        shortGetTtlCache.set(ttlKey, { expiresAt: Date.now() + 20000, data: res });
+        return res;
+      },
+
+      async getAllStockSku(
+        params: AllStockSkuQueryParams,
+        authToken?: string | null
+      ): Promise<AllStockSkuPageResponse> {
+        const sp = new URLSearchParams();
+        sp.set('scope', 'sku');
+        sp.set('warehouseId', params.warehouseId);
+        if (typeof params.page === 'number') sp.set('page', String(params.page));
+        if (typeof params.limit === 'number') sp.set('limit', String(params.limit));
+        if (params.status && params.status !== 'all') sp.set('status', params.status);
+        if (params.sort) sp.set('sort', params.sort);
+        if (params.q) sp.set('q', params.q);
+        if (params.groupKey) sp.set('groupKey', params.groupKey);
+        sp.set('includeLocations', params.includeLocations ? '1' : '0');
+        if (params.fields && params.fields.length > 0) sp.set('fields', params.fields.join(','));
+        const url = `/api/warehouse/all-stock?${sp.toString()}`;
+        const ttlKey = `ttl:${authToken ? authToken.slice(0, 24) : 'cookie'}|${url}`;
+        const hit = shortGetTtlCache.get(ttlKey);
+        if (hit && Date.now() < hit.expiresAt) {
+          return hit.data as AllStockSkuPageResponse;
+        }
+        const res = await requestJson<AllStockSkuPageResponse>(
+          url,
+          {
+            method: 'GET',
+            headers: buildAuthHeaders(authToken),
+          },
+          { useEtag: true, dedupKey: 'all_stock_sku' }
+        );
+        shortGetTtlCache.set(ttlKey, { expiresAt: Date.now() + 20000, data: res });
+        return res;
+      },
+
+      async getAllWarehousesMatrix(
+        params: AllWarehousesMatrixQueryParams,
+        authToken?: string | null
+      ): Promise<AllWarehousesMatrixPageResponse> {
+        const sp = new URLSearchParams();
+        sp.set('scope', 'matrix');
+        if (typeof params.page === 'number') sp.set('page', String(params.page));
+        if (typeof params.limit === 'number') sp.set('limit', String(params.limit));
+        if (params.q) sp.set('q', params.q);
+        const url = `/api/warehouse/all-stock?${sp.toString()}`;
+        const ttlKey = `ttl:${authToken ? authToken.slice(0, 24) : 'cookie'}|${url}`;
+        const hit = shortGetTtlCache.get(ttlKey);
+        if (hit && Date.now() < hit.expiresAt) {
+          return hit.data as AllWarehousesMatrixPageResponse;
+        }
+        const res = await requestJson<AllWarehousesMatrixPageResponse>(
+          url,
+          {
+            method: 'GET',
+            headers: buildAuthHeaders(authToken),
+          },
+          { useEtag: true, dedupKey: 'all_stock_matrix' }
+        );
+        shortGetTtlCache.set(ttlKey, { expiresAt: Date.now() + 20000, data: res });
+        return res;
+      },
+
+      async getMasterMeta(
+        params: MasterMetaQueryParams,
+        authToken?: string | null
+      ): Promise<MasterMetaResponse> {
+        const sp = new URLSearchParams();
+        if (params.warehouseId) sp.set('warehouseId', params.warehouseId);
+        if (params.include && params.include.length > 0) sp.set('include', params.include.join(','));
+        const url = `/api/warehouse/master-meta?${sp.toString()}`;
+        const ttlKey = `ttl:${authToken ? authToken.slice(0, 24) : 'cookie'}|${url}`;
+        const hit = shortGetTtlCache.get(ttlKey);
+        if (hit && Date.now() < hit.expiresAt) {
+          return hit.data as MasterMetaResponse;
+        }
+        const res = await requestJson<MasterMetaResponse>(
+          url,
+          {
+            method: 'GET',
+            headers: buildAuthHeaders(authToken),
+          },
+          { useEtag: true, dedupKey: 'master_meta' }
+        );
+        shortGetTtlCache.set(ttlKey, { expiresAt: Date.now() + 60000, data: res });
+        return res;
       },
 
       async getAuditLogs(

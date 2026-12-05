@@ -39,7 +39,7 @@ import {
   parseQty,
   todayISO,
 } from '../utils/format.ts';
-import { byId, targetEl } from '../utils/dom.ts';
+import { byId, debounceFn, targetEl } from '../utils/dom.ts';
 
 // === HALAMAN 2A: SURAT JALAN & ANTREAN INBOUND (INPUT LANGSUNG PER BARIS ANTREAN) ===
 export function getAdminInboundMatches(rows, register) {
@@ -1019,11 +1019,17 @@ export function renderInbound(root, d, _an) {
 
   var searchInbEl = byId('search-inbound');
   if (searchInbEl) {
+    var applyInboundSearch = debounceFn(function () {
+      var wasFocused = document.activeElement && document.activeElement.id === 'search-inbound';
+      renderApp();
+      if (wasFocused) {
+        var s = byId('search-inbound');
+        if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+      }
+    }, 220);
     searchInbEl.addEventListener('input', function (e) {
       appState.inboundSearch = targetEl(e).value;
-      renderApp();
-      var s = byId('search-inbound');
-      if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+      applyInboundSearch();
     });
   }
   var inbPeriodEl = byId('inb-period-filt') as HTMLSelectElement | null;
