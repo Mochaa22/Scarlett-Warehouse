@@ -97,20 +97,20 @@ function isPlainObj(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
-function normBarcode(v: unknown): string {
+export function normBarcode(v: unknown): string {
   const s = String(v ?? '').trim().toUpperCase().replace(/\s+/g, '');
   return s === '8997236031231NEW' ? '8997236031231' : s;
 }
 
-function normLoc(v: unknown): string {
+export function normLoc(v: unknown): string {
   return String(v ?? '').trim().toUpperCase().replace(/\s+/g, ' ');
 }
 
-function normSku(v: unknown): string {
+export function normSku(v: unknown): string {
   return String(v ?? '').trim().toUpperCase();
 }
 
-function stockKey(lok: string, sku: string, barcode: string): string {
+export function stockKey(lok: string, sku: string, barcode: string): string {
   const l = normLoc(lok);
   const s = normSku(sku);
   const b = normBarcode(barcode);
@@ -905,3 +905,52 @@ function pickAllowedFields(row: Record<string, unknown>, allowed: string[]): Rec
   }
   return out;
 }
+
+export function computeWarehouseAvailableBalances(
+  rawWh: Record<string, unknown> | undefined
+): {
+  byLocSku: Map<string, number>;
+  bySku: Map<string, number>;
+  masterBySku: Map<string, { sku: string; barcode: string; nama: string }>;
+  masterByBc: Map<string, { sku: string; barcode: string; nama: string }>;
+  locations: string[];
+} {
+  const idx = getOrComputeWarehouseStockIndex(-1, '__check__', rawWh);
+  const byLocSku = new Map<string, number>();
+  const bySku = new Map<string, number>();
+  const locSet = new Set<string>();
+
+  for (const r of idx.rows) {
+    const k = stockKey(r.lok, r.sku, r.barcode);
+    byLocSku.set(k, (byLocSku.get(k) || 0) + Number(r.qty || 0));
+    const ns = normSku(r.sku);
+    bySku.set(ns, (bySku.get(ns) || 0) + Number(r.qty || 0));
+    if (r.lok) locSet.add(normLoc(r.lok));
+  }
+
+  const wh = isPlainObj(rawWh) ? rawWh : {};
+  const masterBySku = new Map<string, { sku: string; barcode: string; nama: string }>();
+  const masterByBc = new Map<string, { sku: string; barcode: string; nama: string }>();
+  for (const m of filterActiveRecords(wh.master)) {
+    const sku = normSku(m.sku);
+    const barcode = normBarcode(m.barcode);
+    const nama = String(m.nama || '').trim();
+    if (sku && !masterBySku.has(sku)) masterBySku.set(sku, { sku, barcode, nama });
+    if (barcode && !masterByBc.has(barcode)) masterByBc.set(barcode, { sku, barcode, nama });
+  }
+  if (Array.isArray(wh.lokasi)) {
+    for (const l of wh.lokasi) {
+      const nl = normLoc(l);
+      if (nl) locSet.add(nl);
+    }
+  }
+
+  return {
+    byLocSku,
+    bySku,
+    masterBySku,
+    masterByBc,
+    locations: Array.from(locSet).sort(),
+  };
+}
+

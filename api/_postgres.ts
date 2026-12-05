@@ -119,14 +119,14 @@ export function getPostgresFallbackSeed(): string {
   return getParsedPgConfig()?.fallbackSeed || '';
 }
 
-function redactPgErrorMessage(err: unknown): string {
+export function redactPgErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : 'unknown';
   return raw
     .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, 'postgres://[REDACTED]')
     .replace(/(password|pwd|secret|token)\s*=\s*[^\s;,&'"]+/gi, '$1=[REDACTED]');
 }
 
-function getPool(): Pool | null {
+export function getPool(): Pool | null {
   const cfg = getParsedPgConfig();
   if (!cfg) return null;
   if (!globalThis._sgpPgPool || globalThis._sgpPgPoolSig !== cfg.signature) {
@@ -145,7 +145,7 @@ function getPool(): Pool | null {
   return globalThis._sgpPgPool;
 }
 
-async function ensureStoreTable(pool: Pool): Promise<void> {
+export async function ensureStoreTable(pool: Pool): Promise<void> {
   if (!globalThis._sgpPgSchemaPromise) {
     globalThis._sgpPgSchemaPromise = pool
       .query(
@@ -162,6 +162,37 @@ async function ensureStoreTable(pool: Pool): Promise<void> {
       });
   }
   await globalThis._sgpPgSchemaPromise;
+}
+
+export async function withPgTransaction<T>(
+  fn: (client: PoolClient) => Promise<T>
+): Promise<{ available: boolean; result?: T; error?: unknown }> {
+  const pool = getPool();
+  if (!pool) return { available: false };
+  let client: PoolClient;
+  try {
+    await ensureStoreTable(pool);
+    client = await pool.connect();
+  } catch (err) {
+    console.error('PostgreSQL transaction connect error:', redactPgErrorMessage(err));
+    return { available: false, error: err };
+  }
+  let inTx = false;
+  try {
+    await client.query('BEGIN');
+    inTx = true;
+    const result = await fn(client);
+    await client.query('COMMIT');
+    inTx = false;
+    return { available: true, result };
+  } catch (err) {
+    if (inTx) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+    return { available: true, error: err };
+  } finally {
+    client.release();
+  }
 }
 
 export async function pgGetJson<T>(key: string): Promise<{ hit: boolean; value: T | null }> {
